@@ -375,15 +375,25 @@ async def link_discord_member(request: Request):
         tenant_id = get_tenant_id() or 1
         session = db_session()
 
-        # Match exact case-insensitive on roblox_username or discord_username
-        member = session.exec(
-            select(Member).where(
-                Member.tenant_id == tenant_id,
-                Member.is_active == True,
-                (func.lower(Member.roblox_username) == target_username.lower())
-                | (func.lower(Member.discord_username) == target_username.lower()),
-            )
-        ).first()
+        # Match by immutable Roblox User ID or DB Member ID if numeric, else exact case-insensitive username
+        member = None
+        if target_username.isdigit():
+            member = session.exec(
+                select(Member).where(
+                    Member.tenant_id == tenant_id,
+                    Member.is_active == True,
+                    (Member.roblox_id == target_username) | (Member.id == int(target_username)),
+                )
+            ).first()
+        if not member:
+            member = session.exec(
+                select(Member).where(
+                    Member.tenant_id == tenant_id,
+                    Member.is_active == True,
+                    (func.lower(Member.roblox_username) == target_username.lower())
+                    | (func.lower(Member.discord_username) == target_username.lower()),
+                )
+            ).first()
 
         if not member:
             return JSONResponse({
@@ -413,12 +423,13 @@ async def link_discord_member(request: Request):
         log_api_access(request, '/members/link-discord', 'POST', discord_id, True, 200)
         return JSONResponse({
             'success': True,
-            'message': f'Linked Discord account to {member.roblox_username or member.discord_username}.',
+            'message': f'Linked Discord account to {member.roblox_username or member.discord_username} (DB ID #{member.id}).',
             'member': {
                 'id': member.id,
                 'discord_id': member.discord_id,
                 'discord_username': member.discord_username,
                 'roblox_username': member.roblox_username,
+                'roblox_id': member.roblox_id,
                 'current_rank': member.current_rank,
             },
         }, status_code=200)

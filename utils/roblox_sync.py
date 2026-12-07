@@ -366,7 +366,11 @@ def sync_from_roblox(tenant_id: int = 1, roblox_group_id: Optional[str] = None) 
                     if not member.roblox_id:
                         member.roblox_id = str(roblox_member.user_id)
                     if member.roblox_username != roblox_member.username:
+                        old_roblox_name = member.roblox_username
                         member.roblox_username = roblox_member.username
+                        # Keep display username aligned if it mirrored the old Roblox username (member.discord_id stays intact!)
+                        if old_roblox_name and member.discord_username == old_roblox_name:
+                            member.discord_username = roblox_member.username
                     member.last_updated = datetime.utcnow()
                     member.is_active = True
                     stats['updated'] += 1
