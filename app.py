@@ -172,7 +172,6 @@ from routers.members import router as members_router
 from routers.ac import router as ac_router
 from routers.sync import router as sync_router
 from routers.group_settings import router as group_settings_router
-from routers.missions import router as missions_router
 from routers.docs import router as docs_router
 from api.discord_bot_api import router as bot_api_router
 
@@ -184,6 +183,5 @@ app.include_router(members_router)
 app.include_router(ac_router, prefix="/ac")
 app.include_router(sync_router)
 app.include_router(group_settings_router)
-app.include_router(missions_router, prefix="/api/v1/missions")
 app.include_router(bot_api_router, prefix="/api/v1")
 

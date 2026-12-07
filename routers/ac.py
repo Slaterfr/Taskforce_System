@@ -115,10 +115,17 @@ async def clear_all_activities(request: Request):
 @router.api_route('/clear_monthly_entries', methods=['POST'])
 @hct_required
 async def clear_monthly_entries(request: Request):
-    """Delete all monthly activity entries for this tenant so they do not accumulate indefinitely."""
+    """Delete monthly activity entries for a specific YYYY-MM month (or all if unspecified)."""
     tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
+    form = await request.form()
+    month_key = (form.get("month_key") or "").strip()
+
+    if month_key and len(month_key) == 7 and "-" in month_key:
+        deleted_count = ac_service.clear_monthly_entries_for_month(month_key, tenant_id=tenant_id)
+        flash(request, f'Reset {deleted_count} monthly entries for {month_key}. Other months remain intact.', 'success')
+        return RedirectResponse(f"{url_for(request, 'title_rewards')}?month={month_key}", status_code=303)
+
     deleted_count = ac_service.clear_all_monthly_entries(tenant_id=tenant_id)
-    
     flash(request, f'Successfully deleted {deleted_count} accumulated monthly entries. Monthly title standings have been reset.', 'success')
     return RedirectResponse(url_for(request, 'title_rewards'), status_code=303)
 
@@ -137,23 +144,206 @@ async def clear_titles(request: Request):
 @router.get('/title_rewards')
 @hct_required
 async def title_rewards(request: Request):
-    """Display title rewards for the current AC period"""
+    """Display monthly & cycle title standings, top-5 leaderboards, awards archive, and Discord broadcast."""
+    from database.engine import engine
+    from database.tenant_models import Group
+    from database.ac_models import get_month_key
+    from sqlmodel import Session
+
+    tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
     current_period = ac_service.get_active_period()
-    if not current_period:
-        flash(request, 'No active AC period', 'error')
-        return RedirectResponse(url_for(request, 'ac_dashboard'), status_code=303)
-    
-    # Get all activities for the current period
-    all_activities = ac_service.get_period_activities(current_period.id)
-    
-    # Calculate title rewards purely from database
-    titles = ac_service.calculate_title_rewards(all_activities, current_period)
-    
+
+    available_months = ac_service.get_available_title_months(tenant_id=tenant_id, current_period=current_period)
+    requested_month = (request.query_params.get("month") or "").strip()
+    if requested_month and len(requested_month) == 7 and "-" in requested_month:
+        selected_month = requested_month
+        if selected_month not in available_months:
+            available_months = sorted(set(available_months + [selected_month]), reverse=True)
+    else:
+        selected_month = (
+            get_month_key(current_period.start_date)
+            if current_period and getattr(current_period, "start_date", None)
+            else get_month_key(datetime.utcnow())
+        )
+
+    titles = ac_service.calculate_title_rewards(
+        period=current_period,
+        month_key=selected_month,
+        tenant_id=tenant_id,
+        top_n=5,
+    )
+    month_awards = ac_service.get_title_awards(month_key=selected_month, tenant_id=tenant_id)
+    recent_awards = ac_service.get_title_awards(tenant_id=tenant_id, limit=50)
+
+    sector_name = request.session.get("group_name") or "Nexus Sector"
+    has_webhook_channel = False
+    try:
+        with Session(engine) as session:
+            grp = session.get(Group, tenant_id)
+            if grp:
+                sector_name = grp.name or sector_name
+                has_webhook_channel = bool(grp.webhook_channel_id)
+    except Exception:
+        pass
+
+    discord_preview = ac_service.generate_title_discord_message(
+        titles,
+        period=current_period,
+        month_key=selected_month,
+        sector_name=sector_name,
+    )
+
     return templates.TemplateResponse('ac/title_rewards.html', {
         "request": request,
         "current_period": current_period,
+        "selected_month": selected_month,
+        "available_months": available_months,
         "titles": titles,
+        "month_awards": month_awards,
+        "recent_awards": recent_awards,
+        "discord_preview": discord_preview,
+        "has_webhook_channel": has_webhook_channel,
     })
+
+
+@router.post('/titles/award', name='award_title')
+@hct_required
+async def award_title_route(request: Request):
+    """Persist an earned title award for a specific member and month/cycle."""
+    tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
+    form = await request.form()
+    title_id = int(form.get("title_id"))
+    member_id = int(form.get("member_id"))
+    month_key = (form.get("month_key") or datetime.utcnow().strftime("%Y-%m")).strip()
+    achieved_count = int(form.get("achieved_count") or 0)
+    notes = (form.get("notes") or "").strip() or None
+    actor = request.session.get("roblox_username") or request.session.get("staff_username") or "HC Team"
+
+    current_period = ac_service.get_active_period()
+    res = ac_service.award_title(
+        title_id=title_id,
+        member_id=member_id,
+        month_key=month_key,
+        achieved_count=achieved_count,
+        awarded_by=actor,
+        ac_period_id=current_period.id if current_period else None,
+        notes=notes,
+        tenant_id=tenant_id,
+    )
+    if res.get("success"):
+        if res.get("already_awarded"):
+            flash(request, "This operative already holds that title for this window.", "info")
+        else:
+            aw = res["award"]
+            flash(request, f"Awarded @{aw.title_name} to {aw.member_name} for {month_key}!", "success")
+    else:
+        flash(request, res.get("error", "Could not award title."), "error")
+
+    return RedirectResponse(f"{url_for(request, 'title_rewards')}?month={month_key}", status_code=303)
+
+
+@router.post('/titles/award_all', name='award_all_titles')
+@hct_required
+async def award_all_titles_route(request: Request):
+    """Award all currently qualified leaders (including ties) for the selected month/cycle."""
+    tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
+    form = await request.form()
+    month_key = (form.get("month_key") or datetime.utcnow().strftime("%Y-%m")).strip()
+    actor = request.session.get("roblox_username") or request.session.get("staff_username") or "HC Team"
+
+    current_period = ac_service.get_active_period()
+    res = ac_service.award_all_eligible_titles(
+        period=current_period,
+        month_key=month_key,
+        awarded_by=actor,
+        tenant_id=tenant_id,
+    )
+    flash(
+        request,
+        f"Recorded {res['awarded']} new title award(s) for {month_key}"
+        + (f" ({res['skipped']} already awarded)." if res['skipped'] else "."),
+        "success" if res["awarded"] > 0 else "info",
+    )
+    return RedirectResponse(f"{url_for(request, 'title_rewards')}?month={month_key}", status_code=303)
+
+
+@router.post('/titles/awards/{award_id}/revoke', name='revoke_title_award')
+@hct_required
+async def revoke_title_award_route(request: Request, award_id: int):
+    """Revoke a previously recorded title award."""
+    tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
+    form = await request.form()
+    month_key = (form.get("month_key") or "").strip()
+
+    res = ac_service.revoke_title_award(award_id=award_id, tenant_id=tenant_id)
+    if res.get("success"):
+        aw = res["award"]
+        flash(request, f"Revoked @{aw.title_name} from {aw.member_name}.", "info")
+    else:
+        flash(request, res.get("error", "Title award not found."), "error")
+
+    dest = f"{url_for(request, 'title_rewards')}?month={month_key}" if month_key else url_for(request, 'title_rewards')
+    return RedirectResponse(dest, status_code=303)
+
+
+@router.post('/titles/broadcast', name='broadcast_titles')
+@hct_required
+async def broadcast_titles_route(request: Request):
+    """Broadcast title rewards announcement to the sector's configured Discord webhook channel."""
+    from api.discord_bot_api import send_discord_notification
+
+    tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
+    form = await request.form()
+    month_key = (form.get("month_key") or datetime.utcnow().strftime("%Y-%m")).strip()
+    message = (form.get("message") or "").strip()
+    override_webhook = (form.get("webhook_url") or "").strip()
+
+    if not message:
+        flash(request, "Announcement message cannot be empty.", "error")
+        return RedirectResponse(f"{url_for(request, 'title_rewards')}?month={month_key}", status_code=303)
+
+    title_header = f"Title Accolades — {month_key}"
+    if override_webhook:
+        if not (
+            override_webhook.startswith("https://discord.com/api/webhooks/")
+            or override_webhook.startswith("https://discordapp.com/api/webhooks/")
+        ):
+            flash(request, "Invalid webhook URL. Must be an official https://discord.com/api/webhooks/... URL.", "error")
+            return RedirectResponse(f"{url_for(request, 'title_rewards')}?month={month_key}", status_code=303)
+        ok = send_discord_webhook(override_webhook, message, title_header)
+    else:
+        ok = send_discord_notification(message, title=title_header, tenant_id=tenant_id)
+
+    if ok:
+        flash(request, f"Title accolades for {month_key} broadcast to Discord successfully!", "success")
+    else:
+        flash(request, "Could not deliver Discord broadcast. Configure a Webhook Channel ID in Sector Settings or supply a Discord webhook URL.", "error")
+
+    return RedirectResponse(f"{url_for(request, 'title_rewards')}?month={month_key}", status_code=303)
+
+
+@router.get('/titles/export', name='export_titles_csv')
+@hct_required
+async def export_titles_csv_route(request: Request):
+    """Export monthly title standings and persisted awards as CSV."""
+    from io import BytesIO
+    from database.ac_models import get_month_key
+
+    tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
+    current_period = ac_service.get_active_period()
+    month_key = (request.query_params.get("month") or "").strip()
+    if not (month_key and len(month_key) == 7 and "-" in month_key):
+        month_key = get_month_key(current_period.start_date) if current_period else get_month_key(datetime.utcnow())
+
+    titles = ac_service.calculate_title_rewards(period=current_period, month_key=month_key, tenant_id=tenant_id, top_n=10)
+    awards = ac_service.get_title_awards(month_key=month_key, tenant_id=tenant_id)
+    csv_text = ac_service.export_titles_csv(titles, month_key, awards)
+
+    return StreamingResponse(
+        BytesIO(csv_text.encode("utf-8")),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=titles_{month_key}.csv"},
+    )
 
 
 @router.api_route('/send_title_webhook', methods=['POST'])

@@ -1,25 +1,55 @@
 {% extends "base.html" %}
 {% from "components/_macros.html" import nx_page_header, nx_card_header, nx_badge, nx_progress_bar, nx_empty_state %}
 
-{% block title %}Title Accolades &amp; Standings — Nexus{% endblock %}
+{% block title %}Title Accolades &amp; Monthly Standings — Nexus{% endblock %}
 
 {% block content %}
+<style>
+  .modal { z-index: 1060 !important; }
+  .modal-backdrop { z-index: 1050 !important; }
+  .modal-dialog { z-index: 1065 !important; pointer-events: auto !important; }
+  .modal-content { pointer-events: auto !important; }
+</style>
+
 {% call nx_page_header(
-    title="Sector Accolades & Title Rewards",
-    subtitle="Live leaderboard standings for cycle " ~ (current_period.period_name if current_period else 'Active Period') ~ ".",
-    eyebrow="ADMINISTRATION // ACCOLADES & COMMENDATIONS",
+    title="Sector Accolades & Monthly Title Standings",
+    subtitle="Calendar-tracked monthly standings (" ~ selected_month ~ ") and active cycle accolades" ~ (" — " ~ current_period.period_name if current_period else ""),
+    eyebrow="ADMINISTRATION // ACCOLADES & MONTHLY TRACKING",
     icon="trophy"
 ) %}
-  <form action="{{ url_for('clear_monthly_entries') }}" method="post" class="d-inline"
-        onsubmit="return confirm('Are you sure you want to delete ALL accumulated monthly entries for this group? This will reset accumulated monthly title counts to 0.');">
-    <button type="submit" class="nx-btn nx-btn-danger">
-      <i data-lucide="trash-2"></i>
-      <span>Reset Monthly Ledger</span>
+  <!-- Month Picker -->
+  <form method="get" action="{{ url_for('title_rewards') }}" class="d-inline-flex align-items-center gap-2">
+    <select name="month" class="form-select nx-input nx-mono" style="width: auto; min-width: 128px; height: 34px; font-size: 0.8rem;" onchange="this.form.submit()" aria-label="Select Month">
+      {% for mk in available_months %}
+      <option value="{{ mk }}" {% if mk == selected_month %}selected{% endif %}>{{ mk }}</option>
+      {% endfor %}
+    </select>
+  </form>
+
+  {% if titles %}
+  <form action="{{ url_for('award_all_titles') }}" method="post" class="d-inline"
+        onsubmit="return confirm('Record permanent TitleAward entries for all qualified leaders in {{ selected_month }}?');">
+    <input type="hidden" name="month_key" value="{{ selected_month }}">
+    <button type="submit" class="nx-btn nx-btn-primary">
+      <i data-lucide="award"></i>
+      <span>Award Qualified</span>
     </button>
   </form>
+
+  <button type="button" class="nx-btn nx-btn-secondary" data-bs-toggle="modal" data-bs-target="#broadcastTitlesModal">
+    <i data-lucide="send"></i>
+    <span>Broadcast</span>
+  </button>
+
+  <a href="{{ url_for('export_titles_csv') }}?month={{ selected_month }}" class="nx-btn nx-btn-secondary">
+    <i data-lucide="download"></i>
+    <span>CSV</span>
+  </a>
+  {% endif %}
+
   <a href="{{ url_for('ac_config') }}#titles-tab" class="nx-btn nx-btn-secondary">
     <i data-lucide="sliders-horizontal"></i>
-    <span>Configure Titles</span>
+    <span>Configure</span>
   </a>
   <a href="{{ url_for('ac_dashboard') }}" class="nx-btn nx-btn-secondary">
     <i data-lucide="arrow-left"></i>
@@ -27,49 +57,96 @@
   </a>
 {% endcall %}
 
-<!-- Title Winners & Leaderboards Grid -->
+<!-- Title Winners & Top-5 Leaderboards Grid -->
 <div class="row g-3 mb-4">
   {% if titles %}
     {% for title, info in titles.items() %}
-    <div class="col-md-6">
-      <div class="nx-card h-100" style="{{ 'border-color: var(--nx-warning-border) !important;' if info.qualified else '' }}">
+    <div class="col-lg-6">
+      <div class="nx-card h-100" style="{{ 'border-color: var(--nx-success-border) !important;' if info.is_awarded else ('border-color: var(--nx-warning-border) !important;' if info.qualified else '') }}">
         <div class="nx-card-header">
           <div class="d-flex align-items-center gap-2">
             <i data-lucide="{{ 'award' if info.qualified else 'trophy' }}"
-               class="{{ 'nx-text-warning' if info.qualified else 'nx-text-cyan' }}" style="width: 17px; height: 17px;"></i>
+               class="{{ 'nx-text-success' if info.is_awarded else ('nx-text-warning' if info.qualified else 'nx-text-cyan') }}" style="width: 17px; height: 17px;"></i>
             <h2 class="nx-card-title">@{{ title }}</h2>
+            {% if info.is_tie %}
+              {{ nx_badge("TIE", variant="warning", mono=True) }}
+            {% endif %}
           </div>
-          {% if info.qualified %}
-            {{ nx_badge("QUALIFIED WINNER", variant="warning", mono=True) }}
-          {% elif info.has_participants %}
-            {{ nx_badge("LEADING", variant="cyan", mono=True) }}
-          {% else %}
-            {{ nx_badge("UNCONTESTED", variant="neutral", mono=True) }}
-          {% endif %}
+          <div class="d-flex align-items-center gap-1.5">
+            {% if info.is_awarded %}
+              {{ nx_badge("AWARDED", variant="success", mono=True) }}
+            {% elif info.qualified %}
+              {{ nx_badge("QUALIFIED", variant="warning", mono=True) }}
+            {% elif info.has_participants %}
+              {{ nx_badge("IN PROGRESS", variant="cyan", mono=True) }}
+            {% else %}
+              {{ nx_badge("UNCONTESTED", variant="neutral", mono=True) }}
+            {% endif %}
+          </div>
         </div>
 
-        <div class="nx-card-body">
-          <div class="d-flex align-items-center justify-content-between mb-2">
-            <div>
-              <div class="nx-eyebrow mb-0">{{ 'MONTHLY ACCUMULATED' if info.is_monthly else 'SINGLE CYCLE' }}</div>
-              <div class="fw-bold nx-text-primary" style="font-size: 1.15rem;">
-                {% if info.has_participants %}{{ info.winner }}{% else %}<span class="nx-text-muted">No participants yet</span>{% endif %}
+        <div class="nx-card-body d-flex flex-column justify-content-between">
+          <div>
+            <div class="d-flex align-items-center justify-content-between mb-2">
+              <div>
+                <div class="nx-eyebrow mb-0">
+                  {{ 'MONTHLY ACCUMULATED (' ~ selected_month ~ ')' if info.is_monthly else 'ACTIVE CYCLE' }}
+                </div>
+                <div class="fw-bold nx-text-primary" style="font-size: 1.1rem;">
+                  {% if info.has_participants %}{{ info.winner }}{% else %}<span class="nx-text-muted">No participants yet</span>{% endif %}
+                </div>
+              </div>
+              <div class="text-end">
+                <div class="nx-mono fw-bold nx-text-cyan" style="font-size: 1.05rem;">
+                  {{ info.count }} <span class="nx-text-secondary" style="font-size: 0.78rem;">/ {{ info.quantity_required }}+</span>
+                </div>
+                <div class="nx-text-secondary" style="font-size: 0.72rem;">{{ info.activity_required }}</div>
               </div>
             </div>
-            <div class="text-end">
-              <div class="nx-mono fw-bold nx-text-cyan" style="font-size: 1.1rem;">
-                {{ info.count }} <span class="nx-text-secondary" style="font-size: 0.78rem;">/ {{ info.quantity_required }}+</span>
+
+            {% if info.description %}
+            <p class="nx-text-secondary mb-2" style="font-size: 0.8rem;">{{ info.description }}</p>
+            {% endif %}
+
+            {{ nx_progress_bar(percentage=info.progress_pct) }}
+
+            <!-- Top-5 Leaderboard -->
+            {% if info.leaderboard %}
+            <div class="mt-3 pt-3 border-top" style="border-color: var(--nx-border) !important;">
+              <div class="nx-eyebrow mb-2">TOP STANDINGS</div>
+              <div class="d-flex flex-column gap-1.5">
+                {% for row in info.leaderboard %}
+                <div class="d-flex align-items-center justify-content-between px-2.5 py-1.5 rounded"
+                     style="background: var(--nx-bg); border: 1px solid var(--nx-border); font-size: 0.8rem; padding: 0.4rem 0.65rem;">
+                  <div class="d-flex align-items-center gap-2 min-w-0">
+                    <span class="nx-mono fw-semibold {{ 'nx-text-cyan' if row.position == 1 else 'nx-text-muted' }}" style="width: 22px;">#{{ row.position }}</span>
+                    <a href="{{ url_for('member_detail', member_id=row.member_id) }}" class="nx-text-primary text-decoration-none fw-medium text-truncate">
+                      {{ row.member_name }}
+                    </a>
+                    <span class="nx-text-muted d-none d-sm-inline" style="font-size: 0.72rem;">{{ row.rank }}</span>
+                  </div>
+                  <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                    <span class="nx-mono {{ 'nx-text-success fw-semibold' if row.qualified else 'nx-text-secondary' }}">{{ row.count }}</span>
+                    {% if row.member_id in info.awarded_member_ids %}
+                      <span class="nx-badge nx-badge--success nx-mono" style="font-size: 0.65rem;">HELD</span>
+                    {% elif row.qualified %}
+                      <form method="post" action="{{ url_for('award_title') }}" class="m-0">
+                        <input type="hidden" name="title_id" value="{{ info.title_id }}">
+                        <input type="hidden" name="member_id" value="{{ row.member_id }}">
+                        <input type="hidden" name="month_key" value="{{ selected_month }}">
+                        <input type="hidden" name="achieved_count" value="{{ row.count }}">
+                        <button type="submit" class="nx-btn nx-btn-secondary nx-btn-sm" style="padding: 0.15rem 0.5rem; font-size: 0.7rem;" title="Record award for {{ row.member_name }}">
+                          Award
+                        </button>
+                      </form>
+                    {% endif %}
+                  </div>
+                </div>
+                {% endfor %}
               </div>
-              <div class="nx-text-secondary" style="font-size: 0.72rem;">Required: {{ info.activity_required }}</div>
             </div>
+            {% endif %}
           </div>
-
-          <p class="nx-text-secondary mb-3" style="font-size: 0.8125rem;">
-            {{ info.description if info.description else info.requirement }}
-          </p>
-
-          {% set pct = [(info.count / info.quantity_required * 100)|round|int, 100]|min if info.quantity_required > 0 else 0 %}
-          {{ nx_progress_bar(percentage=pct) }}
         </div>
       </div>
     </div>
@@ -88,68 +165,149 @@
   {% endif %}
 </div>
 
-<!-- Accolade Rules Table & Persistence Notice -->
-{% if titles %}
+<!-- Hall of Fame (Persisted Awards Archive) & Monthly Ledger Controls -->
 <div class="row g-4">
   <div class="col-lg-8">
     <div class="nx-card h-100">
-      {{ nx_card_header(title="Configured Accolade Rules & Cadence", icon="list-checks") }}
+      {{ nx_card_header(
+          title="Awarded Titles Hall of Fame",
+          subtitle="Persisted accolades across monthly and cycle windows (displayed on operative dossiers)",
+          icon="medal",
+          badge_text=(recent_awards|length) ~ " RECORDED",
+          badge_variant="cyan"
+      ) }}
       <div class="p-0">
+        {% if recent_awards %}
         <div class="table-responsive">
-          <table class="table nx-table align-middle">
+          <table class="table nx-table align-middle mb-0">
             <thead>
               <tr>
-                <th>Title Designation</th>
-                <th>Activity Type</th>
-                <th>Threshold</th>
-                <th class="text-end">Cadence</th>
+                <th>Month</th>
+                <th>Title</th>
+                <th>Operative</th>
+                <th>Achieved</th>
+                <th>Awarded By</th>
+                <th class="text-end">Action</th>
               </tr>
             </thead>
             <tbody>
-              {% for title, info in titles.items() %}
+              {% for aw in recent_awards %}
               <tr>
+                <td class="nx-mono nx-text-secondary">{{ aw.month_key }}</td>
                 <td>
-                  <strong class="nx-text-primary">@{{ title }}</strong>
-                  {% if info.description %}
-                  <div class="nx-text-secondary" style="font-size: 0.75rem;">{{ info.description }}</div>
-                  {% endif %}
+                  <strong class="nx-text-primary">@{{ aw.title_name }}</strong>
+                  <span class="ms-1">{{ nx_badge('M' if aw.period_type == 'monthly' else 'C', variant='neutral' if aw.period_type == 'monthly' else 'cyan', mono=True) }}</span>
                 </td>
-                <td>{{ nx_badge(info.activity_required, variant="cyan", mono=True) }}</td>
-                <td class="nx-mono nx-text-primary">{{ info.quantity_required }}+ entries</td>
+                <td>
+                  <a href="{{ url_for('member_detail', member_id=aw.member_id) }}" class="nx-text-cyan text-decoration-none fw-medium">
+                    {{ aw.member_name }}
+                  </a>
+                </td>
+                <td class="nx-mono nx-text-primary">{{ aw.achieved_count }}</td>
+                <td class="nx-text-secondary" style="font-size: 0.78rem;">
+                  {{ aw.awarded_by }}
+                  <div class="nx-mono nx-text-muted" style="font-size: 0.68rem;">{{ aw.awarded_at.strftime('%Y-%m-%d') if aw.awarded_at else '' }}</div>
+                </td>
                 <td class="text-end">
-                  {{ nx_badge('MONTHLY' if info.is_monthly else 'CYCLE', variant='neutral' if info.is_monthly else 'cyan', mono=True) }}
+                  <form method="post" action="{{ url_for('revoke_title_award', award_id=aw.id) }}" class="m-0"
+                        onsubmit="return confirm('Revoke @{{ aw.title_name }} from {{ aw.member_name }}?');">
+                    <input type="hidden" name="month_key" value="{{ selected_month }}">
+                    <button type="submit" class="nx-btn-icon" title="Revoke Award">
+                      <i data-lucide="x-circle" class="nx-text-danger" style="width: 14px; height: 14px;"></i>
+                    </button>
+                  </form>
                 </td>
               </tr>
               {% endfor %}
             </tbody>
           </table>
         </div>
+        {% else %}
+        <div class="p-4">
+          {{ nx_empty_state(
+              icon="award",
+              title="No Titles Recorded Yet",
+              description="Use the Award buttons on qualified standings above (or 'Award Qualified') to permanently archive monthly & cycle winners."
+          ) }}
+        </div>
+        {% endif %}
       </div>
     </div>
   </div>
 
   <div class="col-lg-4">
     <div class="nx-card h-100">
-      {{ nx_card_header(title="Monthly Ledger Controls", icon="database") }}
-      <div class="nx-card-body d-flex flex-column justify-content-between">
+      {{ nx_card_header(title="Monthly Ledger Controls", subtitle="Calendar bucket: " ~ selected_month, icon="database") }}
+      <div class="nx-card-body d-flex flex-column justify-content-between gap-3">
         <div>
           <p class="nx-text-secondary mb-2" style="font-size: 0.8125rem;">
-            Monthly titles accumulate across all AC cycles within the month using replicated ledger entries (<code>MonthlyActivityEntry</code>).
+            Monthly titles accumulate across all AC cycles within the calendar month (<code>{{ selected_month }}</code>) using replicated <code>MonthlyActivityEntry</code> records.
           </p>
-          <p class="nx-text-secondary mb-4" style="font-size: 0.8125rem;">
-            When a single cycle's activities are cleared, monthly progress remains intact until explicitly purged at month end.
+          <p class="nx-text-secondary mb-0" style="font-size: 0.8125rem;">
+            Individual activity deletions stay synced automatically. Clearing an AC cycle for rollover preserves monthly progress.
           </p>
         </div>
+
         <form action="{{ url_for('clear_monthly_entries') }}" method="post"
-              onsubmit="return confirm('Delete ALL accumulated monthly entries for this sector?');">
+              onsubmit="return confirm('Reset accumulated monthly entries ONLY for {{ selected_month }}? Awarded Hall of Fame records and other months will NOT be deleted.');">
+          <input type="hidden" name="month_key" value="{{ selected_month }}">
           <button type="submit" class="nx-btn nx-btn-danger w-100">
             <i data-lucide="trash-2"></i>
-            <span>Purge All Monthly Entries</span>
+            <span>Reset {{ selected_month }} Ledger</span>
           </button>
         </form>
       </div>
     </div>
   </div>
 </div>
-{% endif %}
+
+<!-- MODAL: BROADCAST TITLES TO DISCORD -->
+<div class="modal fade tf-modal" id="broadcastTitlesModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-lg">
+    <div class="modal-content">
+      <form action="{{ url_for('broadcast_titles') }}" method="post">
+        <input type="hidden" name="month_key" value="{{ selected_month }}">
+        <div class="modal-header">
+          <h5 class="modal-title fw-semibold mb-0" style="font-size: 0.95rem;">
+            Broadcast Title Accolades ({{ selected_month }}) to Discord
+          </h5>
+          <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body p-4">
+          {% if has_webhook_channel %}
+          <div class="p-2.5 rounded mb-3 d-flex align-items-center gap-2"
+               style="background: var(--nx-success-muted); border: 1px solid var(--nx-success-border); padding: 0.6rem 0.85rem; font-size: 0.8rem;">
+            <i data-lucide="check-circle-2" class="nx-text-success" style="width: 16px; height: 16px;"></i>
+            <span class="nx-text-primary">Will deliver automatically to your sector's configured <strong>Webhook Notifications Channel</strong>.</span>
+          </div>
+          {% else %}
+          <div class="p-2.5 rounded mb-3 d-flex align-items-center gap-2"
+               style="background: var(--nx-warning-muted); border: 1px solid var(--nx-warning-border); padding: 0.6rem 0.85rem; font-size: 0.8rem;">
+            <i data-lucide="alert-triangle" class="nx-text-warning" style="width: 16px; height: 16px;"></i>
+            <span class="nx-text-primary">No sector Webhook Channel ID configured in <a href="{{ url_for('group_settings') }}" class="nx-text-cyan">Sector Settings</a>. Paste a Discord webhook URL below to send.</span>
+          </div>
+          {% endif %}
+
+          <div class="mb-3">
+            <label class="form-label">Announcement Message</label>
+            <textarea name="message" rows="8" class="form-control nx-input nx-mono" style="font-size: 0.8rem;" required>{{ discord_preview }}</textarea>
+          </div>
+
+          <div class="mb-0">
+            <label class="form-label">Optional Webhook URL Override <span class="nx-text-muted">(leave blank to use Sector Channel)</span></label>
+            <input type="url" name="webhook_url" class="form-control nx-input nx-mono"
+                   placeholder="https://discord.com/api/webhooks/..." {% if not has_webhook_channel %}required{% endif %}>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="nx-btn nx-btn-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="submit" class="nx-btn nx-btn-primary">
+            <i data-lucide="send"></i>
+            <span>Send Broadcast</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
 {% endblock %}

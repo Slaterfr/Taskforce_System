@@ -68,6 +68,33 @@
       </div>
     </div>
 
+    <!-- Earned Title Accolades Card -->
+    {% if member_awards %}
+    <div class="nx-card">
+      {{ nx_card_header(
+          title="Earned Title Accolades",
+          subtitle="Verified monthly & cycle commendations",
+          icon="trophy",
+          badge_text=(member_awards|length) ~ " TITLES",
+          badge_variant="warning"
+      ) }}
+      <div class="nx-card-body">
+        <div class="d-flex flex-column gap-2">
+          {% for aw in member_awards %}
+          <div class="p-2.5 rounded d-flex align-items-center justify-content-between"
+               style="background: var(--nx-bg); border: 1px solid var(--nx-warning-border); padding: 0.55rem 0.75rem;">
+            <div>
+              <div class="fw-semibold nx-text-primary" style="font-size: 0.84rem;">@{{ aw.title_name }}</div>
+              <div class="nx-mono nx-text-secondary" style="font-size: 0.7rem;">{{ aw.month_key }} &bull; {{ aw.achieved_count }} logged</div>
+            </div>
+            {{ nx_badge('MONTHLY' if aw.period_type == 'monthly' else 'CYCLE', variant='warning', mono=True) }}
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+    {% endif %}
+
     <!-- Promotion History Card -->
     <div class="nx-card">
       {{ nx_card_header(

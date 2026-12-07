@@ -4,9 +4,6 @@ from database.models import (
     PromotionLog,
     RankMapping,
     MemberStats,
-    Mission,
-    MissionCompletion,
-    MonthlyStat,
 )
 from database.ac_models import (
     ACPeriod,
@@ -18,6 +15,7 @@ from database.ac_models import (
     ActivityType,
     RankQuota,
     Title,
+    TitleAward,
 )
 from database.tenant_models import (
     User,
@@ -42,9 +40,6 @@ __all__ = [
     "PromotionLog",
     "RankMapping",
     "MemberStats",
-    "Mission",
-    "MissionCompletion",
-    "MonthlyStat",
     "ACPeriod",
     "ActivityEntry",
     "MonthlyActivityEntry",
@@ -54,5 +49,6 @@ __all__ = [
     "ActivityType",
     "RankQuota",
     "Title",
+    "TitleAward",
 ]
 

@@ -87,6 +87,8 @@ class MonthlyActivityEntry(SQLModel, table=True):
     tenant_id: int = Field(default=1, index=True)
     member_id: int = Field(foreign_key="members.id")
     ac_period_id: int = Field(foreign_key="ac_periods.id")
+    activity_entry_id: Optional[int] = Field(default=None, index=True)
+    month_key: Optional[str] = Field(default=None, max_length=7, index=True)  # e.g. '2026-12'
     activity_type: str = Field(max_length=50)
     points: float
     description: Optional[str] = None
@@ -100,6 +102,8 @@ class MonthlyActivityEntry(SQLModel, table=True):
         return {
             "id": self.id,
             "tenant_id": self.tenant_id,
+            "activity_entry_id": self.activity_entry_id,
+            "month_key": self.month_key or (self.activity_date.strftime("%Y-%m") if self.activity_date else None),
             "activity_type": self.activity_type,
             "points": self.points,
             "description": self.description,
@@ -281,13 +285,57 @@ class Title(SQLModel, table=True):
         }
 
 
+class TitleAward(SQLModel, table=True):
+    """Persistent archive of earned/awarded titles per member and month or AC cycle."""
+    __tablename__ = "title_awards"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    tenant_id: int = Field(default=1, index=True)
+    title_id: Optional[int] = Field(default=None, foreign_key="titles.id", index=True)
+    title_name: str = Field(max_length=100, index=True)
+    member_id: int = Field(foreign_key="members.id", index=True)
+    member_name: str = Field(max_length=120)
+    period_type: str = Field(default="monthly", max_length=50)  # 'monthly' or 'cycle'
+    month_key: str = Field(max_length=7, index=True)  # 'YYYY-MM'
+    ac_period_id: Optional[int] = Field(default=None, foreign_key="ac_periods.id", index=True)
+    achieved_count: int = Field(default=0)
+    awarded_by: str = Field(default="HC Team", max_length=100)
+    awarded_at: datetime = Field(default_factory=datetime.utcnow)
+    revoked_at: Optional[datetime] = Field(default=None)
+    notes: Optional[str] = Field(default=None, max_length=255)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "tenant_id": self.tenant_id,
+            "title_id": self.title_id,
+            "title_name": self.title_name,
+            "member_id": self.member_id,
+            "member_name": self.member_name,
+            "period_type": self.period_type,
+            "month_key": self.month_key,
+            "ac_period_id": self.ac_period_id,
+            "achieved_count": self.achieved_count,
+            "awarded_by": self.awarded_by,
+            "awarded_at": self.awarded_at.strftime("%Y-%m-%d %H:%M") if self.awarded_at else None,
+            "revoked_at": self.revoked_at.strftime("%Y-%m-%d %H:%M") if self.revoked_at else None,
+            "is_active": self.revoked_at is None,
+            "notes": self.notes,
+        }
+
+
 # -- Statistical helpers (require a Session, no more Model.query) --------------
 
+def get_month_key(dt: Optional[datetime]) -> str:
+    """Return canonical calendar month key 'YYYY-MM'."""
+    ref = dt or datetime.utcnow()
+    return ref.strftime("%Y-%m")
+
+
 def get_month_group(ac_period: ACPeriod) -> tuple:
-    """Return (year, month, month_group) for the period."""
+    """Return calendar (year, month) for the period (multi-tenant safe; never uses global PK)."""
     start = ac_period.start_date
-    month_group = ((ac_period.id - 1) // 2) + 1
-    return (start.year, start.month, month_group)
+    return (start.year, start.month)
 
 
 def capture_period_statistics(ac_period: ACPeriod, session: Session) -> None:
@@ -469,4 +517,8 @@ def get_taskmaster_winner(ac_period: ACPeriod, session: Optional[Session] = None
 
 
 def is_last_period_of_month(ac_period: ACPeriod) -> bool:
-    return ac_period.id % 2 == 0
+    """Return True when the period's end_date falls in the final week of its calendar month."""
+    if not ac_period or not ac_period.end_date:
+        return False
+    end = ac_period.end_date
+    return (end + timedelta(days=7)).month != end.month or end.day >= 25

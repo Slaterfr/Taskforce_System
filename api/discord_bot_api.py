@@ -303,6 +303,168 @@ async def search_members(request: Request):
         }, status_code=500)
 
 
+# ============================================================================
+# DISCORD-TO-ROBLOX IDENTITY LINKING
+# ============================================================================
+
+@router.get('/members/by-discord-id/{discord_id}', dependencies=[Depends(verify_api_key)])
+async def get_member_by_discord_id(request: Request, discord_id: str):
+    """Resolve an active sector member by their linked Discord User ID."""
+    try:
+        from sqlmodel import select
+        from database.models import Member
+        from utils.tenant_context import get_tenant_id
+
+        tenant_id = get_tenant_id() or 1
+        member = db_session().exec(
+            select(Member).where(
+                Member.tenant_id == tenant_id,
+                Member.discord_id == str(discord_id).strip(),
+                Member.is_active == True,
+            )
+        ).first()
+
+        if not member:
+            log_api_access(request, f'/members/by-discord-id/{discord_id}', 'GET', success=False, response_code=404)
+            return JSONResponse({
+                'success': False,
+                'error': 'not_linked',
+                'message': 'No operative linked to this Discord account in this sector.',
+            }, status_code=404)
+
+        awards = ac_service.get_member_title_awards(member.id, tenant_id=tenant_id)
+        log_api_access(request, f'/members/by-discord-id/{discord_id}', 'GET', success=True, response_code=200)
+        return JSONResponse({
+            'success': True,
+            'member': {
+                'id': member.id,
+                'discord_id': member.discord_id,
+                'discord_username': member.discord_username,
+                'roblox_username': member.roblox_username,
+                'roblox_id': member.roblox_id,
+                'current_rank': member.current_rank,
+                'join_date': member.join_date.isoformat() if member.join_date else None,
+                'earned_titles': [a.to_dict() for a in awards],
+            },
+        }, status_code=200)
+    except Exception as e:
+        _logger.error(f"Error resolving member by discord_id {discord_id}: {e}", exc_info=True)
+        return JSONResponse({'success': False, 'error': 'server_error', 'message': str(e)}, status_code=500)
+
+
+@router.post('/members/link-discord', dependencies=[Depends(verify_api_key)])
+async def link_discord_member(request: Request):
+    """Link a Discord User ID to an active sector operative by Roblox or Discord username."""
+    try:
+        from sqlalchemy import func
+        from sqlmodel import select
+        from database.models import Member
+        from utils.tenant_context import get_tenant_id
+
+        data = await _safe_get_json(request)
+        discord_id = str(data.get('discord_id') or '').strip()
+        target_username = str(data.get('roblox_username') or data.get('username') or '').strip()
+
+        if not discord_id or not target_username:
+            return JSONResponse({
+                'success': False,
+                'error': 'missing_fields',
+                'message': 'discord_id and roblox_username are required.',
+            }, status_code=400)
+
+        tenant_id = get_tenant_id() or 1
+        session = db_session()
+
+        # Match exact case-insensitive on roblox_username or discord_username
+        member = session.exec(
+            select(Member).where(
+                Member.tenant_id == tenant_id,
+                Member.is_active == True,
+                (func.lower(Member.roblox_username) == target_username.lower())
+                | (func.lower(Member.discord_username) == target_username.lower()),
+            )
+        ).first()
+
+        if not member:
+            return JSONResponse({
+                'success': False,
+                'error': 'member_not_found',
+                'message': f'Could not find active operative "{target_username}" on this sector roster.',
+            }, status_code=404)
+
+        # Ensure this Discord ID is not linked to a different member in the same tenant
+        prev_links = session.exec(
+            select(Member).where(
+                Member.tenant_id == tenant_id,
+                Member.discord_id == discord_id,
+                Member.id != member.id,
+            )
+        ).all()
+        for prev in prev_links:
+            prev.discord_id = None
+            session.add(prev)
+
+        member.discord_id = discord_id
+        member.last_updated = datetime.utcnow()
+        session.add(member)
+        session.commit()
+        session.refresh(member)
+
+        log_api_access(request, '/members/link-discord', 'POST', discord_id, True, 200)
+        return JSONResponse({
+            'success': True,
+            'message': f'Linked Discord account to {member.roblox_username or member.discord_username}.',
+            'member': {
+                'id': member.id,
+                'discord_id': member.discord_id,
+                'discord_username': member.discord_username,
+                'roblox_username': member.roblox_username,
+                'current_rank': member.current_rank,
+            },
+        }, status_code=200)
+    except Exception as e:
+        db_session().rollback()
+        _logger.error(f"Error linking discord member: {e}", exc_info=True)
+        return JSONResponse({'success': False, 'error': 'server_error', 'message': str(e)}, status_code=500)
+
+
+@router.delete('/members/link-discord/{discord_id}', dependencies=[Depends(verify_api_key)])
+async def unlink_discord_member(request: Request, discord_id: str):
+    """Unlink a Discord User ID from any member in the current sector."""
+    try:
+        from sqlmodel import select
+        from database.models import Member
+        from utils.tenant_context import get_tenant_id
+
+        tenant_id = get_tenant_id() or 1
+        session = db_session()
+        linked = session.exec(
+            select(Member).where(
+                Member.tenant_id == tenant_id,
+                Member.discord_id == str(discord_id).strip(),
+            )
+        ).all()
+
+        if not linked:
+            return JSONResponse({
+                'success': False,
+                'error': 'not_linked',
+                'message': 'Your Discord account is not currently linked to any operative in this sector.',
+            }, status_code=404)
+
+        for m in linked:
+            m.discord_id = None
+            session.add(m)
+        session.commit()
+
+        log_api_access(request, f'/members/link-discord/{discord_id}', 'DELETE', discord_id, True, 200)
+        return JSONResponse({'success': True, 'message': 'Discord account unlinked successfully.'}, status_code=200)
+    except Exception as e:
+        db_session().rollback()
+        _logger.error(f"Error unlinking discord member {discord_id}: {e}", exc_info=True)
+        return JSONResponse({'success': False, 'error': 'server_error', 'message': str(e)}, status_code=500)
+
+
 @router.get('/members/{member_id}', dependencies=[Depends(verify_api_key)])
 async def get_member(request: Request, member_id: int):
     """
@@ -332,12 +494,14 @@ async def get_member(request: Request, member_id: int):
 
         member_data = {
             'id': member.id,
+            'discord_id': member.discord_id,
             'discord_username': member.discord_username,
             'roblox_username': member.roblox_username,
             'roblox_id': member.roblox_id,
             'current_rank': member.current_rank,
             'join_date': member.join_date.isoformat() if member.join_date else None,
             'last_updated': member.last_updated.isoformat() if member.last_updated else None,
+            'earned_titles': [a.to_dict() for a in ac_service.get_member_title_awards(member.id)],
             'recent_activities': [
                 {
                     'type': a.activity_type,
@@ -763,6 +927,60 @@ async def get_quotas_api(request: Request):
         }, status_code=500)
 
 
+@router.get('/titles', dependencies=[Depends(verify_api_key)])
+async def get_titles_api(request: Request):
+    """
+    Get monthly & cycle title standings, top-5 leaderboards, and persisted awards for this sector.
+    Optional query param: ?month=YYYY-MM
+    """
+    try:
+        from database.ac_models import get_month_key
+        from utils.tenant_context import get_tenant_id
+
+        tenant_id = get_tenant_id() or 1
+        current_period = ac_service.get_active_period()
+        requested_month = (request.query_params.get('month') or '').strip()
+        if requested_month and len(requested_month) == 7 and '-' in requested_month:
+            month_key = requested_month
+        else:
+            month_key = (
+                get_month_key(current_period.start_date)
+                if current_period and getattr(current_period, 'start_date', None)
+                else get_month_key(datetime.utcnow())
+            )
+
+        standings = ac_service.calculate_title_rewards(
+            period=current_period,
+            month_key=month_key,
+            tenant_id=tenant_id,
+            top_n=5,
+        )
+        awards = ac_service.get_title_awards(month_key=month_key, tenant_id=tenant_id)
+        available_months = ac_service.get_available_title_months(
+            tenant_id=tenant_id,
+            current_period=current_period,
+        )
+
+        log_api_access(request, '/titles', 'GET', success=True, response_code=200)
+        return JSONResponse({
+            'success': True,
+            'month_key': month_key,
+            'period_name': current_period.period_name if current_period else None,
+            'available_months': available_months,
+            'titles': standings,
+            'awards': [a.to_dict() for a in awards],
+            'count': len(standings),
+        }, status_code=200)
+    except Exception as e:
+        _logger.error(f"Error getting titles: {e}", exc_info=True)
+        log_api_access(request, '/titles', 'GET', success=False, response_code=500)
+        return JSONResponse({
+            'success': False,
+            'error': 'server_error',
+            'message': f'Error retrieving titles: {str(e)}'
+        }, status_code=500)
+
+
 # ============================================================================
 # ACTIVITY MANAGEMENT
 # ============================================================================
@@ -1079,21 +1297,45 @@ async def get_member_points(request: Request, member_id: int):
             }, status_code=404)
 
         quota_progress = ac_service.get_quota_progress(member, current_period)
-        
+
+        from database.ac_models import InactivityNotice, ACExemption
+        ia_notice = db_session().query(InactivityNotice).filter_by(
+            member_id=member.id,
+            ac_period_id=current_period.id,
+        ).first()
+        exemption = db_session().query(ACExemption).filter_by(
+            member_id=member.id,
+            ac_period_id=current_period.id,
+        ).first()
+
+        if exemption:
+            status_label = 'Exempt'
+        elif ia_notice:
+            status_label = 'Protected (IA)'
+        elif quota_progress['quota'] > 0 and quota_progress['total_points'] >= quota_progress['quota']:
+            status_label = 'Passed'
+        else:
+            status_label = 'In Progress'
+
         log_api_access(request, f'/members/{member_id}/points', 'GET', success=True, response_code=200)
 
         return JSONResponse({
             'success': True,
             'member': {
                 'id': member.id,
+                'discord_id': member.discord_id,
                 'discord_username': member.discord_username,
-                'current_rank': member.current_rank
+                'roblox_username': member.roblox_username,
+                'current_rank': member.current_rank,
             },
             'points': {
                 'total_points': quota_progress['total_points'],
                 'quota': quota_progress['quota'],
                 'percentage': quota_progress['percentage'],
-                'period_name': current_period.period_name
+                'period_name': current_period.period_name,
+                'is_protected': bool(ia_notice),
+                'is_exempt': bool(exemption),
+                'status': status_label,
             }
         }, status_code=200)
         
@@ -1105,6 +1347,250 @@ async def get_member_points(request: Request, member_id: int):
             'error': 'server_error',
             'message': f'Error retrieving points: {str(e)}'
         }, status_code=500)
+
+
+# ============================================================================
+# MULTI-MEMBER BULK LOGGING, IA / EXEMPTIONS & CYCLE SUMMARY
+# ============================================================================
+
+@router.post('/activity/bulk', dependencies=[Depends(verify_api_key)])
+async def bulk_log_activity_members(request: Request):
+    """
+    Log an activity for multiple operatives in a single call (ideal for event attendance).
+    Request Body:
+        member_names (list[str]): Usernames or Roblox names to log for (required)
+        activity_type (str): Configured activity type (required)
+        quantity (int): Entries per member (default 1, max 50)
+        description (str): Optional citation/notes
+        discord_user_id (str): Caller Discord user ID
+        logged_by (str): Display name of officer logging
+    """
+    try:
+        from sqlalchemy import func
+        from sqlmodel import select
+        from database.models import Member
+        from utils.tenant_context import get_tenant_id
+
+        data = await _safe_get_json(request)
+        member_names = data.get('member_names') or []
+        activity_type = (data.get('activity_type') or '').strip()
+        quantity = max(1, min(50, int(data.get('quantity', 1) or 1)))
+        description = (data.get('description') or '').strip() or None
+        discord_user_id = data.get('discord_user_id')
+        logged_by = data.get('logged_by') or (f"Discord User {discord_user_id}" if discord_user_id else "Cortex")
+
+        if not member_names or not isinstance(member_names, list) or not activity_type:
+            return JSONResponse({
+                'success': False,
+                'error': 'missing_fields',
+                'message': 'member_names (non-empty list) and activity_type are required.',
+            }, status_code=400)
+
+        tenant_id = get_tenant_id() or 1
+        current_period = ac_service.get_active_period()
+        if not current_period:
+            return JSONResponse({
+                'success': False,
+                'error': 'no_active_period',
+                'message': 'No active AC period. Please create one first.',
+            }, status_code=404)
+
+        valid_types = ac_service.get_activity_types_map(tenant_id=tenant_id)
+        matched_type = next((k for k in valid_types if k.lower() == activity_type.lower()), None)
+        if not matched_type:
+            return JSONResponse({
+                'success': False,
+                'error': 'invalid_activity_type',
+                'message': f'Invalid activity type "{activity_type}".',
+                'valid_types': list(valid_types.keys()),
+            }, status_code=400)
+
+        session = db_session()
+        succeeded = []
+        failed = []
+        seen_member_ids = set()
+
+        for raw_name in member_names[:50]:
+            q = str(raw_name).strip()
+            if not q:
+                continue
+
+            # Resolve by exact discord/roblox username first, then prefix/contains
+            member = session.exec(
+                select(Member).where(
+                    Member.tenant_id == tenant_id,
+                    Member.is_active == True,
+                    (func.lower(Member.roblox_username) == q.lower())
+                    | (func.lower(Member.discord_username) == q.lower()),
+                )
+            ).first()
+            if not member:
+                matches = member_service.search_members(q, tenant_id=tenant_id)
+                if len(matches) == 1:
+                    member = matches[0]
+                elif len(matches) > 1:
+                    failed.append({'query': q, 'reason': f'Ambiguous ({len(matches)} matches)'})
+                    continue
+
+            if not member:
+                failed.append({'query': q, 'reason': 'Not found on roster'})
+                continue
+
+            if member.id in seen_member_ids:
+                continue
+            seen_member_ids.add(member.id)
+
+            res = ac_service.log_activity(
+                member.id,
+                matched_type,
+                description=description,
+                logged_by=logged_by,
+                quantity=quantity,
+                mark_limited=True,
+                period=current_period,
+            )
+            if res.get('success'):
+                qp = res.get('quota_progress', {})
+                succeeded.append({
+                    'member_id': member.id,
+                    'name': member.discord_username or member.roblox_username,
+                    'count': res.get('count', quantity),
+                    'points_added': res.get('points', 0) * res.get('count', quantity),
+                    'total_points': qp.get('total_points', 0),
+                    'quota': qp.get('quota', 0),
+                })
+            else:
+                failed.append({
+                    'query': q,
+                    'name': member.discord_username or member.roblox_username,
+                    'reason': res.get('message', res.get('error', 'Failed')),
+                })
+
+        if succeeded:
+            names_str = ", ".join(s['name'] for s in succeeded[:25])
+            if len(succeeded) > 25:
+                names_str += f" (+{len(succeeded) - 25} more)"
+            qty_tag = f" (x{quantity})" if quantity > 1 else ""
+            notif = (
+                f"**Bulk Activity Logged**\n"
+                f"Activity: **{matched_type}**{qty_tag}\n"
+                f"Operatives ({len(succeeded)}): {names_str}\n"
+                f"Logged by: {logged_by}"
+            )
+            if description:
+                notif += f"\nNotes: {description}"
+            send_discord_notification(notif, title="Bulk Activity Log", tenant_id=tenant_id)
+
+        log_api_access(request, '/activity/bulk', 'POST', discord_user_id, True, 200)
+        return JSONResponse({
+            'success': True,
+            'activity_type': matched_type,
+            'quantity': quantity,
+            'succeeded': succeeded,
+            'failed': failed,
+            'succeeded_count': len(succeeded),
+            'failed_count': len(failed),
+        }, status_code=200)
+    except Exception as e:
+        db_session().rollback()
+        _logger.error(f"Error in bulk_log_activity_members: {e}", exc_info=True)
+        return JSONResponse({'success': False, 'error': 'server_error', 'message': str(e)}, status_code=500)
+
+
+@router.post('/members/{member_id}/ia', dependencies=[Depends(verify_api_key)])
+async def toggle_member_ia_api(request: Request, member_id: int):
+    """Toggle Inactivity Notice (IA) protection for a member in the active AC period."""
+    try:
+        data = await _safe_get_json(request)
+        reason = (data.get('reason') or 'Discord IA Toggle').strip()
+        approved_by = (data.get('approved_by') or 'Staff').strip()
+        res = ac_service.toggle_ia_status(member_id, reason=reason, approved_by=approved_by)
+        status_code = 200 if res.get('success') else 400
+        log_api_access(request, f'/members/{member_id}/ia', 'POST', data.get('discord_user_id'), bool(res.get('success')), status_code)
+        return JSONResponse(res, status_code=status_code)
+    except Exception as e:
+        db_session().rollback()
+        _logger.error(f"Error toggling IA for member {member_id}: {e}", exc_info=True)
+        return JSONResponse({'success': False, 'error': 'server_error', 'message': str(e)}, status_code=500)
+
+
+@router.post('/members/{member_id}/exempt', dependencies=[Depends(verify_api_key)])
+async def toggle_member_exempt_api(request: Request, member_id: int):
+    """Toggle AC Exemption for a member in the active AC period."""
+    try:
+        data = await _safe_get_json(request)
+        reason = (data.get('reason') or 'Discord Exemption Toggle').strip()
+        approved_by = (data.get('approved_by') or 'Staff').strip()
+        res = ac_service.toggle_exempt_status(member_id, reason=reason, approved_by=approved_by)
+        status_code = 200 if res.get('success') else 400
+        log_api_access(request, f'/members/{member_id}/exempt', 'POST', data.get('discord_user_id'), bool(res.get('success')), status_code)
+        return JSONResponse(res, status_code=status_code)
+    except Exception as e:
+        db_session().rollback()
+        _logger.error(f"Error toggling exemption for member {member_id}: {e}", exc_info=True)
+        return JSONResponse({'success': False, 'error': 'server_error', 'message': str(e)}, status_code=500)
+
+
+@router.get('/cycle', dependencies=[Depends(verify_api_key)])
+async def get_cycle_summary_api(request: Request):
+    """Return active AC cycle dates, compliance summary counts, and top 5 point leaders."""
+    try:
+        current_period = ac_service.get_active_period()
+        if not current_period:
+            return JSONResponse({
+                'success': False,
+                'error': 'no_active_period',
+                'message': 'No active AC cycle is configured for this sector.',
+            }, status_code=404)
+
+        progress = ac_service.build_member_progress(current_period)
+        total = len(progress)
+        passed = sum(1 for p in progress if p['status'] == 'Passed')
+        protected = sum(1 for p in progress if p['is_protected'] or p['is_exempt'])
+        at_risk = sum(1 for p in progress if not (p['is_protected'] or p['is_exempt']) and p['percentage'] < 50)
+        in_progress = total - passed - protected
+
+        now = datetime.utcnow()
+        days_remaining = max(0, (current_period.end_date - now).days) if current_period.end_date else 0
+
+        top_leaders = sorted(progress, key=lambda x: (-x['points'], x['member'].discord_username.lower()))[:5]
+        leaders_data = [
+            {
+                'member_id': p['member'].id,
+                'name': p['member'].discord_username or p['member'].roblox_username,
+                'rank': p['member'].current_rank,
+                'points': p['points'],
+                'quota': p['quota'],
+                'percentage': round(p['percentage'], 1),
+                'status': p['status'],
+            }
+            for p in top_leaders
+        ]
+
+        log_api_access(request, '/cycle', 'GET', success=True, response_code=200)
+        return JSONResponse({
+            'success': True,
+            'period': {
+                'id': current_period.id,
+                'name': current_period.period_name,
+                'start_date': current_period.start_date.strftime('%Y-%m-%d') if current_period.start_date else None,
+                'end_date': current_period.end_date.strftime('%Y-%m-%d') if current_period.end_date else None,
+                'days_remaining': days_remaining,
+                'is_finalized': bool(current_period.is_finalized),
+            },
+            'summary': {
+                'total': total,
+                'passed': passed,
+                'protected': protected,
+                'in_progress': in_progress,
+                'at_risk': at_risk,
+                'pass_rate': round(((passed + protected) / total * 100), 1) if total > 0 else 0.0,
+            },
+            'top_leaders': leaders_data,
+        }, status_code=200)
+    except Exception as e:
+        _logger.error(f"Error getting cycle summary: {e}", exc_info=True)
+        return JSONResponse({'success': False, 'error': 'server_error', 'message': str(e)}, status_code=500)
 
 
 # ============================================================================

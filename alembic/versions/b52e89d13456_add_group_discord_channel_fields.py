@@ -18,15 +18,33 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    # Add ranks_channel_id, activity_channel_id, and webhook_channel_id to groups table
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    if not insp.has_table('groups'):
+        return
+
+    existing_cols = {c['name'] for c in insp.get_columns('groups')}
+    # Add ranks_channel_id, activity_channel_id, and webhook_channel_id idempotently
     with op.batch_alter_table('groups') as batch_op:
-        batch_op.add_column(sa.Column('ranks_channel_id', sa.String(length=50), nullable=True))
-        batch_op.add_column(sa.Column('activity_channel_id', sa.String(length=50), nullable=True))
-        batch_op.add_column(sa.Column('webhook_channel_id', sa.String(length=50), nullable=True))
+        if 'ranks_channel_id' not in existing_cols:
+            batch_op.add_column(sa.Column('ranks_channel_id', sa.String(length=50), nullable=True))
+        if 'activity_channel_id' not in existing_cols:
+            batch_op.add_column(sa.Column('activity_channel_id', sa.String(length=50), nullable=True))
+        if 'webhook_channel_id' not in existing_cols:
+            batch_op.add_column(sa.Column('webhook_channel_id', sa.String(length=50), nullable=True))
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    if not insp.has_table('groups'):
+        return
+
+    existing_cols = {c['name'] for c in insp.get_columns('groups')}
     with op.batch_alter_table('groups') as batch_op:
-        batch_op.drop_column('webhook_channel_id')
-        batch_op.drop_column('activity_channel_id')
-        batch_op.drop_column('ranks_channel_id')
+        if 'webhook_channel_id' in existing_cols:
+            batch_op.drop_column('webhook_channel_id')
+        if 'activity_channel_id' in existing_cols:
+            batch_op.drop_column('activity_channel_id')
+        if 'ranks_channel_id' in existing_cols:
+            batch_op.drop_column('ranks_channel_id')

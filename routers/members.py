@@ -42,14 +42,18 @@ async def members(request: Request):
 @router.get('/member/{member_id}')
 @staff_required
 async def member_detail(request: Request, member_id):
+    from services import ac_service
     detail = member_service.get_member_profile_details(member_id)
     if not detail:
-        
         raise HTTPException(status_code=404, detail='Not Found')
-    return templates.TemplateResponse('member_detail.html', {"request": request,
-                           "member":detail['member'],
-                           "activities":detail['activities'],
-                           "promotions":detail['promotions']})
+    member_awards = ac_service.get_member_title_awards(detail['member'].id)
+    return templates.TemplateResponse('member_detail.html', {
+        "request": request,
+        "member": detail['member'],
+        "activities": detail['activities'],
+        "promotions": detail['promotions'],
+        "member_awards": member_awards,
+    })
 
 
 @router.api_route('/add_member', methods=['GET', 'POST'])

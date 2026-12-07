@@ -6,13 +6,12 @@ from utils.tenant_context import get_tenant_id
 
 # Tenant-scoped models that require automated isolation
 from database.models import (
-    Member, ActivityLog, PromotionLog, RankMapping, MemberStats,
-    Mission, MissionCompletion, MonthlyStat
+    Member, ActivityLog, PromotionLog, RankMapping, MemberStats
 )
 from database.ac_models import (
     ACPeriod, ActivityEntry, MonthlyActivityEntry,
     InactivityNotice, ACExemption, PeriodStatistics,
-    ActivityType, RankQuota, Title
+    ActivityType, RankQuota, Title, TitleAward
 )
 
 from database.permission_models import (
@@ -21,10 +20,9 @@ from database.permission_models import (
 
 TENANT_SCOPED_MODELS = [
     Member, ActivityLog, PromotionLog, RankMapping, MemberStats,
-    Mission, MissionCompletion, MonthlyStat,
     ACPeriod, ActivityEntry, MonthlyActivityEntry,
     InactivityNotice, ACExemption, PeriodStatistics,
-    ActivityType, RankQuota, Title,
+    ActivityType, RankQuota, Title, TitleAward,
     RankPermission
 ]
 
@@ -85,4 +83,22 @@ def get_session():
 
 def create_db():
     SQLModel.metadata.create_all(engine)
+    # Safely ensure newly added columns exist on pre-existing databases
+    try:
+        from sqlalchemy import inspect, text
+        insp = inspect(engine)
+        if insp.has_table("monthly_activity_entries"):
+            cols = {c["name"] for c in insp.get_columns("monthly_activity_entries")}
+            with engine.begin() as conn:
+                if "activity_entry_id" not in cols:
+                    conn.execute(text("ALTER TABLE monthly_activity_entries ADD COLUMN activity_entry_id INTEGER"))
+                if "month_key" not in cols:
+                    conn.execute(text("ALTER TABLE monthly_activity_entries ADD COLUMN month_key VARCHAR(7)"))
+        if insp.has_table("groups"):
+            gcols = {c["name"] for c in insp.get_columns("groups")}
+            with engine.begin() as conn:
+                if "discord_group_id" not in gcols:
+                    conn.execute(text("ALTER TABLE groups ADD COLUMN discord_group_id VARCHAR(50)"))
+    except Exception:
+        pass
 

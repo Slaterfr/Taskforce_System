@@ -49,6 +49,19 @@
             <span class="nx-mono nx-text-secondary">{{ member.join_date.strftime('%Y-%m-%d') if member.join_date else 'N/A' }}</span>
           </div>
         </div>
+
+        {% if member_awards %}
+        <div class="mt-3 pt-3 border-top" style="border-color: var(--nx-border) !important;">
+          <div class="nx-eyebrow mb-2">EARNED ACCOLADES</div>
+          <div class="d-flex flex-wrap gap-1.5">
+            {% for aw in member_awards %}
+            <span class="nx-badge nx-badge--warning nx-mono" title="Awarded {{ aw.month_key }} ({{ aw.achieved_count }} logged)">
+              @{{ aw.title_name }} · {{ aw.month_key }}
+            </span>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
       </div>
     </div>
   </div>

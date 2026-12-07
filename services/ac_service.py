@@ -6,7 +6,7 @@ from sqlalchemy import func
 from sqlmodel import select, Session
 
 from database.engine import db_session
-from database.models import Member, MonthlyStat
+from database.models import Member
 from utils.tenant_context import get_tenant_id
 from database.ac_constants import (
     ACTIVITY_TYPES,
@@ -21,6 +21,8 @@ from database.ac_models import (
     ActivityType,
     RankQuota,
     Title,
+    TitleAward,
+    get_month_key,
     _get_periods_in_group,
     get_hwtm_winner,
     get_leggionary_winner,
@@ -590,16 +592,75 @@ def build_member_progress(period):
 
 
 def _matches_activity_requirement(entry_act_type: str, req: str) -> bool:
-    """Case-insensitive matcher for title activity requirements including presets."""
+    """Case-insensitive matcher for title activity requirements including exact presets."""
     t = (entry_act_type or "").strip().lower()
     r = (req or "").strip().lower()
-    if r in ["all", "all activities", "all activities (combined)", "any"]:
+    if r in ("all", "all activities", "all activities (combined)", "any"):
         return True
-    if "events" in r or "training + raid + patrol" in r:
-        return t in ["training", "raid", "patrol"]
-    if "raids + patrols" in r or "raid + patrol" in r:
-        return t in ["raid", "patrol"]
+    if r in (
+        "events",
+        "all events",
+        "events (training + raid + patrol)",
+        "training + raid + patrol",
+    ):
+        return t in ("training", "raid", "patrol")
+    if r in ("raids + patrols", "raid + patrol"):
+        return t in ("raid", "patrol")
     return t == r
+
+
+def _month_date_bounds(month_key: str):
+    """Return (start_dt, next_month_start_dt) for a 'YYYY-MM' string."""
+    year_s, month_s = month_key.split("-")
+    year, month = int(year_s), int(month_s)
+    start_dt = datetime(year, month, 1)
+    if month == 12:
+        end_dt = datetime(year + 1, 1, 1)
+    else:
+        end_dt = datetime(year, month + 1, 1)
+    return start_dt, end_dt
+
+
+def get_available_title_months(tenant_id: Optional[int] = None, current_period=None) -> list:
+    """Return distinct 'YYYY-MM' keys (newest first) from monthly entries, awards, and periods."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    session = db_session()
+    months = set()
+
+    # Always include current calendar month and active period start month
+    months.add(get_month_key(datetime.utcnow()))
+    if current_period and getattr(current_period, "start_date", None):
+        months.add(get_month_key(current_period.start_date))
+
+    # Distinct months from MonthlyActivityEntry
+    m_rows = session.exec(
+        select(MonthlyActivityEntry.month_key, MonthlyActivityEntry.activity_date).where(
+            MonthlyActivityEntry.tenant_id == effective_tenant
+        )
+    ).all()
+    for mk, ad in m_rows:
+        if mk:
+            months.add(mk)
+        elif ad:
+            months.add(get_month_key(ad))
+
+    # Distinct months from TitleAward
+    a_rows = session.exec(
+        select(TitleAward.month_key).where(TitleAward.tenant_id == effective_tenant)
+    ).all()
+    for mk in a_rows:
+        if mk:
+            months.add(mk)
+
+    # Distinct months from ACPeriod
+    p_rows = session.exec(
+        select(ACPeriod.start_date).where(ACPeriod.tenant_id == effective_tenant)
+    ).all()
+    for sd in p_rows:
+        if sd:
+            months.add(get_month_key(sd))
+
+    return sorted(months, reverse=True)
 
 
 def ensure_default_titles_for_tenant(tenant_id: int, session: Optional[Session] = None):
@@ -650,113 +711,405 @@ def ensure_default_titles_for_tenant(tenant_id: int, session: Optional[Session] 
         session.commit()
 
 
-def calculate_title_rewards(all_activities, period):
+def calculate_title_rewards(
+    all_activities=None,
+    period=None,
+    *,
+    month_key: Optional[str] = None,
+    tenant_id: Optional[int] = None,
+    top_n: int = 5,
+):
     """
-    Calculate title reward winners based strictly on what is in the database for each group.
-    Uses MonthlyActivityEntry for persistent title tracking across multiple cycles
-    for monthly awards, and ActivityEntry for cycle-specific awards.
+    Calculate title reward standings, ties, top-N leaderboards, and persisted awards
+    using calendar YYYY-MM monthly buckets (multi-tenant safe).
     """
     titles = {}
     session = db_session()
-    tenant_id = getattr(period, "tenant_id", 1) or 1
+    effective_tenant = _resolve_tenant_id(tenant_id or (getattr(period, "tenant_id", None) if period else None))
 
     # Ensure default titles exist in DB for Taskforce (Tenant 1)
-    ensure_default_titles_for_tenant(tenant_id, session)
+    ensure_default_titles_for_tenant(effective_tenant, session)
 
-    # 1. Fetch configured titles strictly from the database for this group
     title_defs = session.exec(
-        select(Title).where(Title.tenant_id == tenant_id, Title.is_active == True)
+        select(Title)
+        .where(Title.tenant_id == effective_tenant, Title.is_active == True)
+        .order_by(Title.period_type.desc(), Title.name)
     ).all()
 
     if not title_defs:
         return titles
 
-    periods_in_month = _get_periods_in_group(period, session)
-    month_period_ids = [p.id for p in periods_in_month]
+    target_month = month_key or (
+        get_month_key(period.start_date) if period and getattr(period, "start_date", None) else get_month_key(datetime.utcnow())
+    )
+    m_start, m_end = _month_date_bounds(target_month)
+
+    # Batch-load all active members for this tenant once (excludes inactive members & avoids N+1)
+    active_members = session.exec(
+        select(Member).where(Member.tenant_id == effective_tenant, Member.is_active == True)
+    ).all()
+    active_member_map = {m.id: m for m in active_members}
+
+    # Batch-load monthly entries for target_month (matching month_key OR legacy rows by activity_date)
+    all_tenant_monthly = session.exec(
+        select(MonthlyActivityEntry).where(MonthlyActivityEntry.tenant_id == effective_tenant)
+    ).all()
+    monthly_entries = [
+        e for e in all_tenant_monthly
+        if (e.month_key == target_month)
+        or (not e.month_key and e.activity_date and m_start <= e.activity_date < m_end)
+    ]
+
+    # Batch-load cycle entries for the active/selected period
+    cycle_entries = []
+    if period:
+        cycle_entries = session.exec(
+            select(ActivityEntry).where(
+                ActivityEntry.tenant_id == effective_tenant,
+                ActivityEntry.ac_period_id == period.id,
+            )
+        ).all()
+        if not cycle_entries:
+            cycle_entries = [e for e in all_tenant_monthly if e.ac_period_id == period.id]
+
+    # Batch-load active TitleAward records for this month (or period)
+    existing_awards = session.exec(
+        select(TitleAward).where(
+            TitleAward.tenant_id == effective_tenant,
+            TitleAward.month_key == target_month,
+            TitleAward.revoked_at == None,
+        )
+    ).all()
+    awards_by_title = {}
+    for aw in existing_awards:
+        awards_by_title.setdefault(aw.title_id, []).append(aw)
 
     for title_def in title_defs:
         is_monthly = (title_def.period_type == "monthly")
-        
-        # Select persistent data source
-        if is_monthly:
-            # Query MonthlyActivityEntry across all periods in this month group (replicated & persistent)
-            entries = session.exec(
-                select(MonthlyActivityEntry).where(MonthlyActivityEntry.ac_period_id.in_(month_period_ids))
-            ).all()
-        else:
-            # Single AC Cycle: query ActivityEntry for this period, falling back to MonthlyActivityEntry for period
-            entries = session.exec(
-                select(ActivityEntry).where(ActivityEntry.ac_period_id == period.id)
-            ).all()
-            if not entries:
-                entries = session.exec(
-                    select(MonthlyActivityEntry).where(MonthlyActivityEntry.ac_period_id == period.id)
-                ).all()
+        entries = monthly_entries if is_monthly else cycle_entries
 
-        # Tally counts per member matching the activity criteria
+        # Tally counts per active member matching criteria
         member_counts = {}
         for e in entries:
+            if e.member_id not in active_member_map:
+                continue
             if _matches_activity_requirement(e.activity_type, title_def.activity_required):
                 member_counts[e.member_id] = member_counts.get(e.member_id, 0) + 1
 
-        # Determine top performer
-        max_count = 0
-        top_member_id = None
-        for m_id, count in member_counts.items():
-            if count > max_count:
-                max_count = count
-                top_member_id = m_id
+        # Build deterministic sorted leaderboard (count desc, username asc)
+        ranked = sorted(
+            member_counts.items(),
+            key=lambda kv: (
+                -kv[1],
+                (active_member_map[kv[0]].discord_username or active_member_map[kv[0]].roblox_username or "").lower(),
+            ),
+        )
 
-        # Format requirement display label
+        leaderboard = []
+        for idx, (m_id, cnt) in enumerate(ranked[:top_n], start=1):
+            mem = active_member_map[m_id]
+            display = mem.discord_username or mem.roblox_username or f"Member #{m_id}"
+            leaderboard.append({
+                "position": idx,
+                "member_id": m_id,
+                "member_name": display,
+                "rank": mem.current_rank,
+                "count": cnt,
+                "qualified": cnt >= title_def.quantity_required,
+                "pct": min(100, int(round((cnt / title_def.quantity_required) * 100))) if title_def.quantity_required > 0 else 100,
+            })
+
+        max_count = ranked[0][1] if ranked else 0
+        tied_leaders = [
+            {
+                "member_id": m_id,
+                "member_name": active_member_map[m_id].discord_username or active_member_map[m_id].roblox_username or f"Member #{m_id}",
+                "rank": active_member_map[m_id].current_rank,
+                "count": cnt,
+            }
+            for m_id, cnt in ranked
+            if cnt == max_count and max_count > 0
+        ]
+
+        is_qualified = max_count >= title_def.quantity_required and max_count > 0
+        if tied_leaders:
+            winner_name = ", ".join(l["member_name"] for l in tied_leaders)
+            top_member_id = tied_leaders[0]["member_id"]
+        else:
+            winner_name = "No participants"
+            top_member_id = None
+
         req_label = f"{title_def.quantity_required}+ {title_def.activity_required}"
         if title_def.description:
             req_label += f" ({title_def.description})"
         if is_monthly:
-            req_label += " - monthly"
+            req_label += f" [{target_month}]"
 
-        winner_name = "No participants"
-        is_qualified = False
-        if top_member_id:
-            winner_member = session.get(Member, top_member_id)
-            if winner_member:
-                winner_name = winner_member.discord_username or winner_member.roblox_username or "Unknown"
-            is_qualified = max_count >= title_def.quantity_required
+        title_awards_list = awards_by_title.get(title_def.id, [])
+        if not is_monthly and period:
+            title_awards_list = [a for a in title_awards_list if a.ac_period_id == period.id]
+
+        awarded_member_ids = {a.member_id for a in title_awards_list}
 
         titles[title_def.name] = {
-            'winner': winner_name,
-            'count': max_count,
-            'requirement': req_label,
-            'period_award': not is_monthly,
-            'is_monthly': is_monthly,
-            'qualified': is_qualified,
-            'has_participants': max_count > 0,
-            'quantity_required': title_def.quantity_required,
-            'activity_required': title_def.activity_required,
-            'description': title_def.description or '',
+            "title_id": title_def.id,
+            "winner": winner_name,
+            "winner_member_id": top_member_id,
+            "tied_leaders": tied_leaders,
+            "is_tie": len(tied_leaders) > 1,
+            "leaderboard": leaderboard,
+            "count": max_count,
+            "requirement": req_label,
+            "period_award": not is_monthly,
+            "is_monthly": is_monthly,
+            "month_key": target_month,
+            "qualified": is_qualified,
+            "has_participants": max_count > 0,
+            "quantity_required": title_def.quantity_required,
+            "activity_required": title_def.activity_required,
+            "description": title_def.description or "",
+            "progress_pct": min(100, int(round((max_count / title_def.quantity_required) * 100))) if title_def.quantity_required > 0 else 100,
+            "is_awarded": bool(title_awards_list),
+            "awarded_member_ids": list(awarded_member_ids),
+            "awards": [a.to_dict() for a in title_awards_list],
         }
 
     return titles
 
 
-def generate_title_discord_message(titles, period):
-    """Generate Discord message text for qualified title winners."""
-    qualified_titles = {k: v for k, v in titles.items() if v.get('qualified', False)}
+def award_title(
+    title_id: int,
+    member_id: int,
+    month_key: str,
+    achieved_count: int = 0,
+    *,
+    awarded_by: str = "HC Team",
+    ac_period_id: Optional[int] = None,
+    notes: Optional[str] = None,
+    tenant_id: Optional[int] = None,
+) -> dict:
+    """Persist an awarded title to TitleAward (idempotent per member/title/month)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    session = db_session()
+
+    title_def = session.exec(
+        select(Title).where(Title.id == title_id, Title.tenant_id == effective_tenant)
+    ).first()
+    if not title_def:
+        return {"success": False, "error": "Title definition not found"}
+
+    member = session.exec(
+        select(Member).where(Member.id == member_id, Member.tenant_id == effective_tenant)
+    ).first()
+    if not member:
+        return {"success": False, "error": "Member not found"}
+
+    stmt = select(TitleAward).where(
+        TitleAward.tenant_id == effective_tenant,
+        TitleAward.title_id == title_def.id,
+        TitleAward.member_id == member.id,
+        TitleAward.month_key == month_key,
+        TitleAward.revoked_at == None,
+    )
+    if title_def.period_type == "cycle" and ac_period_id:
+        stmt = stmt.where(TitleAward.ac_period_id == ac_period_id)
+    existing = session.exec(stmt).first()
+    if existing:
+        return {"success": True, "already_awarded": True, "award": existing}
+
+    member_name = member.discord_username or member.roblox_username or f"Member #{member.id}"
+    award = TitleAward(
+        tenant_id=effective_tenant,
+        title_id=title_def.id,
+        title_name=title_def.name,
+        member_id=member.id,
+        member_name=member_name,
+        period_type=title_def.period_type,
+        month_key=month_key,
+        ac_period_id=ac_period_id if title_def.period_type == "cycle" else ac_period_id,
+        achieved_count=int(achieved_count or 0),
+        awarded_by=awarded_by or "HC Team",
+        notes=notes.strip() if notes else None,
+    )
+    session.add(award)
+    session.commit()
+    session.refresh(award)
+    return {"success": True, "already_awarded": False, "award": award}
+
+
+def award_all_eligible_titles(
+    period=None,
+    month_key: Optional[str] = None,
+    awarded_by: str = "HC Team",
+    tenant_id: Optional[int] = None,
+) -> dict:
+    """Award every currently qualified leader (including tied leaders) for the month/cycle."""
+    effective_tenant = _resolve_tenant_id(tenant_id or (getattr(period, "tenant_id", None) if period else None))
+    target_month = month_key or (
+        get_month_key(period.start_date) if period and getattr(period, "start_date", None) else get_month_key(datetime.utcnow())
+    )
+    standings = calculate_title_rewards(period=period, month_key=target_month, tenant_id=effective_tenant)
+    created = 0
+    skipped = 0
+
+    for _, info in standings.items():
+        if not info.get("qualified"):
+            continue
+        for leader in info.get("tied_leaders", []):
+            res = award_title(
+                title_id=info["title_id"],
+                member_id=leader["member_id"],
+                month_key=target_month,
+                achieved_count=leader["count"],
+                awarded_by=awarded_by,
+                ac_period_id=period.id if period else None,
+                tenant_id=effective_tenant,
+            )
+            if res.get("success"):
+                if res.get("already_awarded"):
+                    skipped += 1
+                else:
+                    created += 1
+
+    return {"success": True, "awarded": created, "skipped": skipped, "month_key": target_month}
+
+
+def revoke_title_award(award_id: int, tenant_id: Optional[int] = None) -> dict:
+    """Revoke a previously persisted TitleAward (tenant-scoped soft revoke)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    session = db_session()
+    award = session.exec(
+        select(TitleAward).where(TitleAward.id == award_id, TitleAward.tenant_id == effective_tenant)
+    ).first()
+    if not award:
+        return {"success": False, "error": "Title award not found"}
+    award.revoked_at = datetime.utcnow()
+    session.add(award)
+    session.commit()
+    return {"success": True, "award": award}
+
+
+def get_title_awards(
+    month_key: Optional[str] = None,
+    include_revoked: bool = False,
+    tenant_id: Optional[int] = None,
+    limit: int = 100,
+) -> list:
+    """Fetch persisted title awards for a tenant, optionally filtered by month_key."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    session = db_session()
+    stmt = select(TitleAward).where(TitleAward.tenant_id == effective_tenant)
+    if month_key:
+        stmt = stmt.where(TitleAward.month_key == month_key)
+    if not include_revoked:
+        stmt = stmt.where(TitleAward.revoked_at == None)
+    stmt = stmt.order_by(TitleAward.awarded_at.desc()).limit(limit)
+    return session.exec(stmt).all()
+
+
+def get_member_title_awards(member_id: int, tenant_id: Optional[int] = None) -> list:
+    """Fetch all active earned title awards for a specific member."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    session = db_session()
+    return session.exec(
+        select(TitleAward)
+        .where(
+            TitleAward.tenant_id == effective_tenant,
+            TitleAward.member_id == member_id,
+            TitleAward.revoked_at == None,
+        )
+        .order_by(TitleAward.month_key.desc(), TitleAward.awarded_at.desc())
+    ).all()
+
+
+def clear_monthly_entries_for_month(month_key: str, tenant_id: Optional[int] = None) -> int:
+    """Delete MonthlyActivityEntry rows ONLY for a specific YYYY-MM month (preserves other months)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    m_start, m_end = _month_date_bounds(month_key)
+    session = db_session()
+    rows = session.exec(
+        select(MonthlyActivityEntry).where(MonthlyActivityEntry.tenant_id == effective_tenant)
+    ).all()
+    to_delete = [
+        r for r in rows
+        if (r.month_key == month_key)
+        or (not r.month_key and r.activity_date and m_start <= r.activity_date < m_end)
+    ]
+    for r in to_delete:
+        session.delete(r)
+    session.commit()
+    return len(to_delete)
+
+
+def export_titles_csv(titles: dict, month_key: str, awards: list) -> str:
+    """Export current standings & persisted title awards as CSV text."""
+    import csv
+    from io import StringIO
+
+    buf = StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Section", "Month", "Title", "Cadence", "Requirement", "Position", "Member", "Count", "Qualified", "Awarded By", "Awarded At"])
+
+    for title_name, info in titles.items():
+        cadence = "Monthly" if info.get("is_monthly") else "Cycle"
+        lb = info.get("leaderboard") or []
+        if lb:
+            for row in lb:
+                writer.writerow([
+                    "Standings",
+                    month_key,
+                    title_name,
+                    cadence,
+                    info.get("requirement", ""),
+                    f"#{row['position']}",
+                    row["member_name"],
+                    row["count"],
+                    "Yes" if row["qualified"] else "No",
+                    "",
+                    "",
+                ])
+        else:
+            writer.writerow([
+                "Standings", month_key, title_name, cadence, info.get("requirement", ""),
+                "-", "No participants", 0, "No", "", "",
+            ])
+
+    for aw in awards:
+        writer.writerow([
+            "Awarded",
+            aw.month_key,
+            aw.title_name,
+            "Monthly" if aw.period_type == "monthly" else "Cycle",
+            "",
+            "Winner",
+            aw.member_name,
+            aw.achieved_count,
+            "Yes",
+            aw.awarded_by,
+            aw.awarded_at.strftime("%Y-%m-%d %H:%M") if aw.awarded_at else "",
+        ])
+
+    return buf.getvalue()
+
+
+def generate_title_discord_message(titles, period=None, month_key: Optional[str] = None, sector_name: Optional[str] = None):
+    """Generate Discord announcement text for qualified title winners."""
+    qualified_titles = {k: v for k, v in titles.items() if v.get("qualified", False)}
 
     if not qualified_titles:
-        return 'No title winners this cycle (minimum requirements not met).'
+        return "No title winners qualified for this tracking window (minimum requirements not met)."
 
-    message = f"🏆 **Title Rewards - {period.period_name}** 🏆\n\n"
+    header_scope = month_key or (period.period_name if period else "Current Period")
+    prefix = f"[{sector_name}] " if sector_name else ""
+    message = f"🏆 **{prefix}Title Accolades — {header_scope}** 🏆\n\n"
     for title, info in qualified_titles.items():
-        message += f"**@{title}**\n"
-        message += f"👑 Winner: **{info['winner']}**\n"
-        message += f"📊 Achievement: {info['count']} ({info['requirement']})\n"
-        if info.get('is_monthly'):
-            message += "📅 *Monthly Accumulated Award*\n"
-        else:
-            message += "⏱️ *Period Award*\n"
-        message += "\n"
+        cadence_tag = "📅 Monthly Accolade" if info.get("is_monthly") else "⏱️ Cycle Accolade"
+        tie_note = " *(Tie)*" if info.get("is_tie") else ""
+        message += f"**{title}** ({cadence_tag})\n"
+        message += f"👑 Winner{tie_note}: **{info['winner']}** — `{info['count']}` logged\n"
+        message += f"📋 Criteria: {info['requirement']}\n\n"
 
-    return message
+    return message.strip()
 
 
 def get_member_period_points(member_id, period_id):
@@ -873,20 +1226,23 @@ def log_activity(
 
     # Collect the generated IDs (flush populates them).
     created_ids = [e.id for e in activity_entries]
+    entry_month_key = get_month_key(activity_date)
 
-    # Bulk-insert the corresponding MonthlyActivityEntry rows.
+    # Bulk-insert linked MonthlyActivityEntry rows (linked to ActivityEntry.id so mistaken redactions stay in sync)
     monthly_entries = [
         MonthlyActivityEntry(
             tenant_id=tenant_id,
             member_id=member_id,
             ac_period_id=current_period.id,
+            activity_entry_id=entry.id,
+            month_key=entry_month_key,
             activity_type=activity_type,
             points=points,
             description=description,
             activity_date=activity_date,
             logged_by=logged_by,
         )
-        for _ in range(quantity)
+        for entry in activity_entries
     ]
     session.add_all(monthly_entries)
     session.commit()
@@ -962,9 +1318,43 @@ def toggle_exempt_status(member_id, *, reason='Quick log exemption', approved_by
     return {'success': True, 'is_exempt': True, 'message': 'Exemption set'}
 
 
+def _delete_linked_monthly_entry(session, entry: ActivityEntry) -> None:
+    """Remove the matching MonthlyActivityEntry when an ActivityEntry is redacted."""
+    linked = session.exec(
+        select(MonthlyActivityEntry).where(
+            MonthlyActivityEntry.tenant_id == entry.tenant_id,
+            MonthlyActivityEntry.activity_entry_id == entry.id,
+        )
+    ).first()
+    if linked:
+        session.delete(linked)
+        return
+    # Legacy fallback for rows logged before activity_entry_id existed
+    legacy = session.exec(
+        select(MonthlyActivityEntry)
+        .where(
+            MonthlyActivityEntry.tenant_id == entry.tenant_id,
+            MonthlyActivityEntry.member_id == entry.member_id,
+            MonthlyActivityEntry.ac_period_id == entry.ac_period_id,
+            MonthlyActivityEntry.activity_type == entry.activity_type,
+            MonthlyActivityEntry.activity_entry_id == None,
+        )
+        .order_by(MonthlyActivityEntry.id.desc())
+    ).first()
+    if legacy:
+        session.delete(legacy)
+
+
 def delete_activity_entry(activity_id):
-    """Delete an activity entry. Returns metadata needed for API responses."""
-    activity = db_session().exec(select(ActivityEntry).filter_by(id=activity_id)).first()
+    """Delete an activity entry and synchronize its linked MonthlyActivityEntry."""
+    session = db_session()
+    effective_tenant = _resolve_tenant_id()
+    activity = session.exec(
+        select(ActivityEntry).where(
+            ActivityEntry.id == activity_id,
+            ActivityEntry.tenant_id == effective_tenant,
+        )
+    ).first()
     if not activity:
         return {
             'success': False,
@@ -972,15 +1362,20 @@ def delete_activity_entry(activity_id):
             'message': f'Activity with ID {activity_id} not found',
         }
 
-    member = db_session().get(Member, activity.member_id)
+    member = session.exec(
+        select(Member).where(Member.id == activity.member_id, Member.tenant_id == effective_tenant)
+    ).first()
     activity_type = activity.activity_type
     points = activity.points
     ac_period_id = activity.ac_period_id
 
-    db_session().delete(activity)
-    db_session().commit()
+    _delete_linked_monthly_entry(session, activity)
+    session.delete(activity)
+    session.commit()
 
-    current_period = db_session().get(ACPeriod, ac_period_id)
+    current_period = session.exec(
+        select(ACPeriod).where(ACPeriod.id == ac_period_id, ACPeriod.tenant_id == effective_tenant)
+    ).first()
     if current_period and member:
         quota_progress = get_quota_progress(member, current_period)
     else:
@@ -1176,17 +1571,21 @@ def get_member_ac_detail(member_id, period_id, tenant_id: Optional[int] = None):
 
 
 def clear_member_activities(member_id, period_id=None, tenant_id: Optional[int] = None):
-    """Clear all activity entries for a member, optionally restricted to a period (tenant-scoped)."""
+    """Clear all activity entries for a member and sync linked MonthlyActivityEntry rows."""
     effective_tenant = _resolve_tenant_id(tenant_id)
-    query = db_session().query(ActivityEntry).filter(
+    session = db_session()
+    stmt = select(ActivityEntry).where(
         ActivityEntry.member_id == member_id,
         ActivityEntry.tenant_id == effective_tenant,
     )
     if period_id:
-        query = query.filter(ActivityEntry.ac_period_id == period_id)
-    deleted_count = query.delete(synchronize_session=False)
-    db_session().commit()
-    return deleted_count
+        stmt = stmt.where(ActivityEntry.ac_period_id == period_id)
+    entries = session.exec(stmt).all()
+    for entry in entries:
+        _delete_linked_monthly_entry(session, entry)
+        session.delete(entry)
+    session.commit()
+    return len(entries)
 
 
 def get_member_activities(member_id, limit=500):
@@ -1300,9 +1699,11 @@ def delete_activities_by_type(member_id, activity_type, quantity=1, period_id=No
     entries_to_delete = target_query.all()
     deleted_count = len(entries_to_delete)
 
+    session = db_session()
     for entry in entries_to_delete:
-        db_session().delete(entry)
-    db_session().commit()
+        _delete_linked_monthly_entry(session, entry)
+        session.delete(entry)
+    session.commit()
 
     # Compute updated quota progress.
     current_period = get_active_period()

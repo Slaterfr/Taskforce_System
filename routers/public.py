@@ -107,12 +107,14 @@ async def public_member(request: Request, member_id):
     data = member_service.get_public_member_data(member_id)
     if not data or getattr(data['member'], 'tenant_id', None) != tenant_id:
         raise HTTPException(status_code=404, detail='Not Found')
+    member_awards = ac_service.get_member_title_awards(data['member'].id, tenant_id=tenant_id)
     return templates.TemplateResponse(
         'public_member.html',
         {
             "request": request,
             "member": data['member'],
-            "recent_activities": data['recent_activities']
+            "recent_activities": data['recent_activities'],
+            "member_awards": member_awards,
         }
     )
 

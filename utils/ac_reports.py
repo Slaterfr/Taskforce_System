@@ -184,46 +184,33 @@ class ACReportGenerator:
                 act_req = (title_def.activity_required or "").strip().lower()
                 target_counts = {}
 
+                from services.ac_service import _matches_activity_requirement
                 if title_def.period_type == "monthly":
                     # Evaluate accumulated monthly stats using persistent MonthlyActivityEntry across month
-                    stmt = select(MonthlyActivityEntry).where(MonthlyActivityEntry.ac_period_id.in_(month_period_ids))
+                    stmt = select(MonthlyActivityEntry).where(
+                        MonthlyActivityEntry.tenant_id == tenant_id,
+                        MonthlyActivityEntry.ac_period_id.in_(month_period_ids),
+                    )
                     entries = db.exec(stmt).all()
                     for entry in entries:
-                        m_type = (entry.activity_type or "").lower()
-                        match = False
-                        if act_req in ["any", "all", "all activities", "all activities (combined)"]:
-                            match = True
-                        elif act_req in ["events", "all events", "training + raid + patrol"]:
-                            match = m_type in ["training", "raid", "patrol"]
-                        elif act_req in ["raids + patrols", "raid + patrol"]:
-                            match = m_type in ["raid", "patrol"]
-                        else:
-                            match = (m_type == act_req)
-                        
-                        if match:
+                        if _matches_activity_requirement(entry.activity_type, title_def.activity_required):
                             target_counts[entry.member_id] = target_counts.get(entry.member_id, 0) + 1
                 else:
                     # Evaluate single cycle period stats
-                    stmt = select(ActivityEntry).where(ActivityEntry.ac_period_id == self.ac_period.id)
+                    stmt = select(ActivityEntry).where(
+                        ActivityEntry.tenant_id == tenant_id,
+                        ActivityEntry.ac_period_id == self.ac_period.id,
+                    )
                     entries = db.exec(stmt).all()
                     if not entries:
-                        # Fallback to MonthlyActivityEntry for this period if cycle ActivityEntry was cleared
                         entries = db.exec(
-                            select(MonthlyActivityEntry).where(MonthlyActivityEntry.ac_period_id == self.ac_period.id)
+                            select(MonthlyActivityEntry).where(
+                                MonthlyActivityEntry.tenant_id == tenant_id,
+                                MonthlyActivityEntry.ac_period_id == self.ac_period.id,
+                            )
                         ).all()
                     for entry in entries:
-                        e_type = (entry.activity_type or "").lower()
-                        match = False
-                        if act_req in ["any", "all", "all activities", "all activities (combined)"]:
-                            match = True
-                        elif act_req in ["events", "all events", "training + raid + patrol"]:
-                            match = e_type in ["training", "raid", "patrol"]
-                        elif act_req in ["raids + patrols", "raid + patrol"]:
-                            match = e_type in ["raid", "patrol"]
-                        else:
-                            match = (e_type == act_req)
-
-                        if match:
+                        if _matches_activity_requirement(entry.activity_type, title_def.activity_required):
                             target_counts[entry.member_id] = target_counts.get(entry.member_id, 0) + 1
 
                 # Determine top performer who meets minimum quantity
@@ -339,15 +326,15 @@ def send_discord_webhook(webhook_url: str, message: str, title: str = "Title Rew
     embed = {
         "title": title,
         "description": message,
-        "color": 0xFFD700,  # Gold color
+        "color": 0x32C5E8,  # Nexus Electric Cyan
         "timestamp": datetime.utcnow().isoformat(),
         "footer": {
-            "text": "Jedi Taskforce Management System"
+            "text": "Nexus Tactical Operations // Title Accolades"
         }
     }
-    
+
     payload = {
-        "username": "AC Manager",
+        "username": "Nexus Operations",
         "embeds": [embed]
     }
     

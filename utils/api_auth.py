@@ -94,19 +94,6 @@ async def verify_api_key(request: Request):
     )
 
 
-def get_client_identifier():
-    """Get unique identifier for rate limiting (API key hash or IP)"""
-    auth_header = request.headers.get('Authorization', '')
-    
-    if auth_header.startswith('Bearer '):
-        api_key = auth_header[7:]
-        # Use hash of API key as identifier
-        return hashlib.sha256(api_key.encode()).hexdigest()[:16]
-    
-    # Fallback to IP address
-    return request.remote_addr or 'unknown'
-
-
 def check_rate_limit(identifier: str, max_requests: int = 100, window_seconds: int = 60) -> tuple[bool, dict]:
     """
     Check if the request is within rate limits
@@ -143,93 +130,6 @@ def check_rate_limit(identifier: str, max_requests: int = 100, window_seconds: i
     }
     
     return is_allowed, rate_limit_info
-
-
-def api_key_required(f):
-    """
-    Decorator to require valid API key for endpoint access
-    
-    Usage:
-        @app.route('/api/v1/members')
-        @api_key_required
-        def get_members():
-            return jsonify({'members': []})
-    """
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        # Get API key from Authorization header
-        auth_header = request.headers.get('Authorization')
-        
-        if not auth_header:
-            return jsonify({
-                'success': False,
-                'error': 'missing_auth_header',
-                'message': 'Authorization header is required'
-            }), 401
-        
-        if not auth_header.startswith('Bearer '):
-            return jsonify({
-                'success': False,
-                'error': 'invalid_auth_format',
-                'message': 'Authorization header must be in format: Bearer <api_key>'
-            }), 401
-        
-        api_key = auth_header[7:]  # Remove "Bearer " prefix
-        
-        if not verify_api_key(api_key):
-            logger.warning(f"Invalid API key attempt from {request.remote_addr}")
-            return jsonify({
-                'success': False,
-                'error': 'invalid_api_key',
-                'message': 'Invalid API key'
-            }), 401
-        
-        # Check rate limiting
-        client_id = get_client_identifier()
-        max_requests = getattr(settings, 'API_RATE_LIMIT', 100)
-        is_allowed, rate_info = check_rate_limit(client_id, max_requests)
-        
-        # Add rate limit headers
-        response_headers = {
-            'X-RateLimit-Limit': str(rate_info['limit']),
-            'X-RateLimit-Remaining': str(rate_info['remaining']),
-            'X-RateLimit-Reset': str(rate_info['reset'])
-        }
-        
-        if not is_allowed:
-            logger.warning(f"Rate limit exceeded for {client_id}")
-            response = jsonify({
-                'success': False,
-                'error': 'rate_limit_exceeded',
-                'message': f'Rate limit exceeded. Try again in {rate_info["window"]} seconds.',
-                'rate_limit': rate_info
-            })
-            response.status_code = 429
-            for header, value in response_headers.items():
-                response.headers[header] = value
-            return response
-        
-        # Store API key info in request context for logging
-        request.api_authenticated = True
-        request.rate_limit_info = rate_info
-        
-        # Execute the actual endpoint
-        result = f(*args, **kwargs)
-        
-        # Add rate limit headers to successful responses
-        if isinstance(result, tuple):
-            response, status_code = result[0], result[1]
-        else:
-            response = result
-            status_code = 200
-        
-        if hasattr(response, 'headers'):
-            for header, value in response_headers.items():
-                response.headers[header] = value
-        
-        return response, status_code if isinstance(result, tuple) else response
-    
-    return decorated_function
 
 
 def log_api_access(request: Request, endpoint: str, method: str, user_identifier: str = None, 
