@@ -160,11 +160,8 @@ async def title_rewards(request: Request):
         if selected_month not in available_months:
             available_months = sorted(set(available_months + [selected_month]), reverse=True)
     else:
-        selected_month = (
-            get_month_key(current_period.start_date)
-            if current_period and getattr(current_period, "start_date", None)
-            else get_month_key(datetime.utcnow())
-        )
+        # Default to TOP 1 (latest month ordered by date descending)
+        selected_month = available_months[0] if available_months else get_month_key(datetime.utcnow())
 
     titles = ac_service.calculate_title_rewards(
         period=current_period,
@@ -333,7 +330,7 @@ async def export_titles_csv_route(request: Request):
     current_period = ac_service.get_active_period()
     month_key = (request.query_params.get("month") or "").strip()
     if not (month_key and len(month_key) == 7 and "-" in month_key):
-        month_key = get_month_key(current_period.start_date) if current_period else get_month_key(datetime.utcnow())
+        month_key = ac_service.get_latest_title_month(tenant_id=tenant_id, current_period=current_period)
 
     titles = ac_service.calculate_title_rewards(period=current_period, month_key=month_key, tenant_id=tenant_id, top_n=10)
     awards = ac_service.get_title_awards(month_key=month_key, tenant_id=tenant_id)

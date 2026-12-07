@@ -478,8 +478,12 @@ def _rank_sort_key(rank_str):
 
 
 def get_active_period():
-    """Return the current active AC period, or None."""
-    return db_session().exec(select(ACPeriod).filter_by(is_active=True)).first()
+    """Return the latest active AC period (ordered newest start_date first), or None."""
+    return db_session().exec(
+        select(ACPeriod)
+        .filter_by(is_active=True)
+        .order_by(ACPeriod.start_date.desc(), ACPeriod.id.desc())
+    ).first()
 
 
 def members_with_quota_query(tenant_id: Optional[int] = None):
@@ -663,6 +667,12 @@ def get_available_title_months(tenant_id: Optional[int] = None, current_period=N
     return sorted(months, reverse=True)
 
 
+def get_latest_title_month(tenant_id: Optional[int] = None, current_period=None) -> str:
+    """Return the newest (TOP 1) calendar month key 'YYYY-MM' ordered by date descending."""
+    months = get_available_title_months(tenant_id=tenant_id, current_period=current_period)
+    return months[0] if months else get_month_key(datetime.utcnow())
+
+
 def ensure_default_titles_for_tenant(tenant_id: int, session: Optional[Session] = None):
     """Seed standard sector titles for tenant 1 if no titles exist yet."""
     if session is None:
@@ -739,9 +749,7 @@ def calculate_title_rewards(
     if not title_defs:
         return titles
 
-    target_month = month_key or (
-        get_month_key(period.start_date) if period and getattr(period, "start_date", None) else get_month_key(datetime.utcnow())
-    )
+    target_month = month_key or get_latest_title_month(tenant_id=effective_tenant, current_period=period)
     m_start, m_end = _month_date_bounds(target_month)
 
     # Batch-load all active members for this tenant once (excludes inactive members & avoids N+1)
@@ -945,9 +953,7 @@ def award_all_eligible_titles(
 ) -> dict:
     """Award every currently qualified leader (including tied leaders) for the month/cycle."""
     effective_tenant = _resolve_tenant_id(tenant_id or (getattr(period, "tenant_id", None) if period else None))
-    target_month = month_key or (
-        get_month_key(period.start_date) if period and getattr(period, "start_date", None) else get_month_key(datetime.utcnow())
-    )
+    target_month = month_key or get_latest_title_month(tenant_id=effective_tenant, current_period=period)
     standings = calculate_title_rewards(period=period, month_key=target_month, tenant_id=effective_tenant)
     created = 0
     skipped = 0

@@ -939,15 +939,16 @@ async def get_titles_api(request: Request):
 
         tenant_id = get_tenant_id() or 1
         current_period = ac_service.get_active_period()
+        available_months = ac_service.get_available_title_months(
+            tenant_id=tenant_id,
+            current_period=current_period,
+        )
         requested_month = (request.query_params.get('month') or '').strip()
         if requested_month and len(requested_month) == 7 and '-' in requested_month:
             month_key = requested_month
         else:
-            month_key = (
-                get_month_key(current_period.start_date)
-                if current_period and getattr(current_period, 'start_date', None)
-                else get_month_key(datetime.utcnow())
-            )
+            # Default to TOP 1 (latest month ordered by date descending)
+            month_key = available_months[0] if available_months else get_month_key(datetime.utcnow())
 
         standings = ac_service.calculate_title_rewards(
             period=current_period,
@@ -956,10 +957,6 @@ async def get_titles_api(request: Request):
             top_n=5,
         )
         awards = ac_service.get_title_awards(month_key=month_key, tenant_id=tenant_id)
-        available_months = ac_service.get_available_title_months(
-            tenant_id=tenant_id,
-            current_period=current_period,
-        )
 
         log_api_access(request, '/titles', 'GET', success=True, response_code=200)
         return JSONResponse({
