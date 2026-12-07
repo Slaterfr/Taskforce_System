@@ -7,10 +7,12 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime
 from sqlmodel import select, Session
 
+from config import settings
 from database.engine import engine, db_session
 from database.permission_models import RankPermission
 from database.models import RankMapping, Member
 from database.tenant_models import GroupPermissionRule, GroupMember
+from services.roblox_oauth_service import DEFAULT_ROLE_PERMISSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +145,7 @@ def update_rank_permissions(tenant_id: int, updates: List[Dict[str, Any]]) -> in
             session.add(perm)
             updated_count += 1
 
-            # Synchronize with GroupPermissionRule for backward compatibility
+            # Synchronize with GroupPermissionRule so Web & Discord permissions stay aligned
             system_role = "admin" if perm.is_hct else ("staff" if (perm.can_log_activity or perm.can_promote) else "member")
             rule = session.exec(
                 select(GroupPermissionRule).where(
@@ -153,7 +155,18 @@ def update_rank_permissions(tenant_id: int, updates: List[Dict[str, Any]]) -> in
             ).first()
             if rule:
                 rule.system_role = system_role
+                rule.permissions = DEFAULT_ROLE_PERMISSIONS.get(system_role, DEFAULT_ROLE_PERMISSIONS["member"])
                 session.add(rule)
+            else:
+                session.add(
+                    GroupPermissionRule(
+                        group_id=tenant_id,
+                        specific_role_id=int(role_id),
+                        min_roblox_rank=perm.rank_number or 1,
+                        system_role=system_role,
+                        permissions=DEFAULT_ROLE_PERMISSIONS.get(system_role, DEFAULT_ROLE_PERMISSIONS["member"]),
+                    )
+                )
 
         session.commit()
     return updated_count
@@ -177,8 +190,8 @@ def check_member_permission(
     if clean_perm == "hct":
         clean_perm = "is_hct"
 
-    # Platform Developer Master Clearance
-    if discord_id and str(discord_id) == "751920066332721152":
+    # Optional Platform Developer Clearance (configured via PLATFORM_DEV_DISCORD_IDS env var)
+    if discord_id and str(discord_id) in settings.PLATFORM_DEV_DISCORD_IDS:
         return {"allowed": True, "rank": "Developer / General", "reason": "Authorized via Platform Developer Clearance."}
 
     with Session(engine) as session:
@@ -234,13 +247,14 @@ def check_member_permission(
                     "reason": f"Your server rank '{highest.role_name}' does not have permission to {human_perm} in this sector."
                 }
 
-            # If roles provided but none matched a mapped rank directly, check standard tactical roles
-            for r in valid_roles:
-                r_lower = r.lower()
-                if any(w in r_lower for w in ["general", "hct", "high command", "owner", "admin", "commander"]):
-                    return {"allowed": True, "rank": r, "reason": f"Authorized via elevated Discord role '{r}'."}
-                if clean_perm in ["can_log_activity", "can_view_data"] and any(w in r_lower for w in ["staff", "officer", "marshal"]):
-                    return {"allowed": True, "rank": r, "reason": f"Authorized via Discord role '{r}'."}
+            # Only apply generic tactical role name heuristics if this sector has NO configured RankPermission matrix yet
+            if not sector_perms:
+                for r in valid_roles:
+                    r_lower = r.lower()
+                    if any(w in r_lower for w in ["general", "hct", "high command", "owner", "admin", "commander"]):
+                        return {"allowed": True, "rank": r, "reason": f"Authorized via elevated Discord role '{r}'."}
+                    if clean_perm in ["can_log_activity", "can_view_data"] and any(w in r_lower for w in ["staff", "officer", "marshal"]):
+                        return {"allowed": True, "rank": r, "reason": f"Authorized via Discord role '{r}'."}
 
             return {
                 "allowed": False,

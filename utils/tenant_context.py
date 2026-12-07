@@ -138,13 +138,28 @@ def permission_required(permission: str):
 
 from starlette.middleware.base import BaseHTTPMiddleware
 
+def reset_tenant_context() -> None:
+    """Reset all request-scoped tenant ContextVars to clean defaults."""
+    current_tenant_id.set(None)
+    current_user_id.set(None)
+    current_permissions.set([])
+    current_system_role.set("member")
+
+
 class TenantContextMiddleware(BaseHTTPMiddleware):
     """
-    Middleware that extracts tenant context from JWT cookies or Authorization header
-    and registers it in request.state and ContextVars.
+    Middleware that extracts tenant context from JWT cookies or Authorization header,
+    registers it in request.state and ContextVars, and cleans up ContextVars and
+    the scoped SQLAlchemy session after every request.
     """
     async def dispatch(self, request: Request, call_next):
-        ctx = extract_tenant_context(request)
-        request.state.tenant_context = ctx
-        response = await call_next(request)
-        return response
+        from database.engine import db_session
+        reset_tenant_context()
+        try:
+            ctx = extract_tenant_context(request)
+            request.state.tenant_context = ctx
+            response = await call_next(request)
+            return response
+        finally:
+            reset_tenant_context()
+            db_session.remove()

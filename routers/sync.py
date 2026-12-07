@@ -9,7 +9,7 @@ from utils.templates import templates, url_for
 from utils.flash import flash
 from services import member_service
 from services.roblox_oauth_service import DEFAULT_ROLE_PERMISSIONS
-from utils.auth import staff_required
+from utils.auth import staff_required, hct_required
 from utils.roblox_sync import sync_from_roblox, get_roblox_api
 from utils.tenant_context import get_tenant_id, set_tenant_context
 from database.engine import db_session, engine
@@ -23,7 +23,7 @@ router = APIRouter()
 
 
 @router.api_route('/roblox/rank_mappings', methods=['GET', 'POST'])
-@staff_required
+@hct_required
 async def manage_rank_mappings(request: Request):
     """Manage rank mappings, clearance tier rules, and dedicated bot cookies per group."""
     tenant_id = request.session.get("tenant_id") or get_tenant_id() or 1
@@ -157,9 +157,10 @@ async def manage_rank_mappings(request: Request):
                 gid = current_group.roblox_group_id if current_group else getattr(settings, 'ROBLOX_GROUP_ID', None)
                 sync_res = sync_from_roblox(tenant_id=tenant_id, roblox_group_id=gid)
                 if sync_res.get('success'):
+                    stats = sync_res.get('stats', {})
                     flash(
                         request,
-                        f"Auto-mapping complete: {sync_res.get('roles_mapped', 0)} roles synchronized, {sync_res.get('added', 0)} members added, {sync_res.get('updated', 0)} updated.",
+                        f"Auto-mapping complete: {stats.get('roles_mapped', 0)} roles synchronized, {stats.get('added', 0)} members added, {stats.get('updated', 0)} updated.",
                         'success'
                     )
                 else:
@@ -258,9 +259,10 @@ async def sync_now(request: Request):
     try:
         result = sync_from_roblox(tenant_id=tenant_id)
         if result.get('success'):
+            stats = result.get('stats', {})
             flash(
                 request,
-                f"Sync complete: {result.get('roles_mapped', 0)} ranks mapped, {result.get('added', 0)} added, {result.get('updated', 0)} updated.",
+                f"Sync complete: {stats.get('roles_mapped', 0)} ranks mapped, {stats.get('added', 0)} added, {stats.get('updated', 0)} updated.",
                 'success'
             )
         else:
@@ -269,5 +271,10 @@ async def sync_now(request: Request):
         flash(request, f"Sync error: {str(e)}", 'error')
 
     referer = request.headers.get("referer") or "/dashboard"
+    # Prevent open redirect: only allow relative or same-origin URLs
+    from urllib.parse import urlparse
+    parsed = urlparse(referer)
+    if parsed.netloc and parsed.netloc != request.url.netloc:
+        referer = "/dashboard"
     return RedirectResponse(referer, status_code=303)
 

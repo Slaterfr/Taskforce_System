@@ -39,7 +39,7 @@ async def docs_hub(request: Request):
     user_is_staff = is_staff(request)
     user_is_hct = is_hct(request)
 
-    tenant_id = request.session.get("tenant_id") or ctx.get("group_id") or get_tenant_id() or 1
+    tenant_id = request.session.get("tenant_id") or ctx.get("group_id")
     roblox_username = ctx.get("roblox_username") or request.session.get("roblox_username")
     system_role = ctx.get("system_role") or ("admin" if user_is_hct else ("staff" if user_is_staff else "member"))
     roblox_rank = ctx.get("roblox_rank", 1)
@@ -48,35 +48,34 @@ async def docs_hub(request: Request):
     custom_activities = []
     custom_quotas = []
 
-    try:
-        with Session(engine) as session:
-            grp = session.get(Group, tenant_id)
-            if not grp:
-                grp = session.exec(select(Group)).first()
-            if grp:
-                group_data = grp.to_dict()
+    if tenant_id:
+        try:
+            with Session(engine) as session:
+                grp = session.get(Group, tenant_id)
+                if grp:
+                    group_data = {
+                        "id": grp.id,
+                        "name": grp.name,
+                        "roblox_group_id": grp.roblox_group_id,
+                    }
 
-            # Dynamic activities for this sector
-            db_acts = session.exec(
-                select(ActivityType).where(ActivityType.tenant_id == tenant_id, ActivityType.is_active == True)
-            ).all()
-            if not db_acts:
-                db_acts = session.exec(select(ActivityType).where(ActivityType.is_active == True)).all()
-            custom_activities = [a.to_dict() for a in db_acts]
+                # Strictly tenant-scoped activities (never leak other sectors' configs)
+                db_acts = session.exec(
+                    select(ActivityType).where(ActivityType.tenant_id == tenant_id, ActivityType.is_active == True)
+                ).all()
+                custom_activities = [a.to_dict() for a in db_acts]
 
-            # Dynamic quotas for this sector
-            db_quotas = session.exec(
-                select(RankQuota).where(RankQuota.tenant_id == tenant_id)
-            ).all()
-            if not db_quotas:
-                db_quotas = session.exec(select(RankQuota)).all()
-            custom_quotas = [q.to_dict() for q in db_quotas]
-    except Exception as e:
-        logger.warning(f"Error fetching docs context for tenant {tenant_id}: {e}")
+                # Strictly tenant-scoped quotas
+                db_quotas = session.exec(
+                    select(RankQuota).where(RankQuota.tenant_id == tenant_id)
+                ).all()
+                custom_quotas = [q.to_dict() for q in db_quotas]
+        except Exception as e:
+            logger.warning(f"Error fetching docs context for tenant {tenant_id}: {e}")
 
     # Fallback sector identity
-    current_group_name = (group_data or {}).get("name") or request.session.get("group_name") or "Taskforce"
-    active_theme = (group_data or {}).get("settings", {}).get("theme", "neon_purple")
+    current_group_name = (group_data or {}).get("name") or request.session.get("group_name") or "Nexus Platform"
+    active_theme = "nexus"
 
     # Clearance Level computation: 1 (Member), 2 (Staff), 3 (HCT/Admin)
     if user_is_hct or system_role in ["hct", "admin"]:

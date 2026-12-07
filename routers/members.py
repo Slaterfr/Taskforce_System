@@ -137,10 +137,16 @@ async def promote_member(request: Request):
     available_ranks = member_service.get_available_ranks()
 
     if request.method == 'POST':
-        member_id = int((await request.form()).get('member_id')) if (await request.form()).get('member_id') else None
-        new_rank = (await request.form()).get('new_rank', '').strip()
-        reason = (await request.form()).get('reason', '').strip()
-        promoted_by = (await request.form()).get('promoted_by', '').strip() or request.session.get('staff_username', 'Staff')
+        form = await request.form()
+        member_id = int(form.get('member_id')) if form.get('member_id') else None
+        new_rank = (form.get('new_rank') or '').strip()
+        reason = (form.get('reason') or '').strip()
+        promoted_by = (
+            (form.get('promoted_by') or '').strip()
+            or request.session.get('roblox_username')
+            or request.session.get('staff_username')
+            or 'Staff'
+        )
 
         result = member_service.promote_member(
             member_id,
@@ -162,6 +168,7 @@ async def promote_member(request: Request):
                 flash(request, f"Promotion saved, but Roblox sync failed: {roblox_sync.get('message')}", 'warning')
 
         flash(
+            request,
             f'{member.discord_username} promoted from {result["old_rank"]} to {result["new_rank"]}',
             'success',
         )

@@ -170,10 +170,16 @@ class RobloxOAuthService:
             .order_by(GroupPermissionRule.min_roblox_rank.desc())
         ).all()
 
-        # Check explicit rules first
+        # 1. Always check exact specific_role_id rules FIRST so they override rank ranges
+        if role_id:
+            for rule in rules:
+                if rule.specific_role_id and rule.specific_role_id == role_id:
+                    return rule.system_role, rule.permissions or DEFAULT_ROLE_PERMISSIONS.get(rule.system_role, [])
+
+        # 2. Then evaluate rank-range rules (ordered highest min_roblox_rank first)
         for rule in rules:
-            if rule.specific_role_id and rule.specific_role_id == role_id:
-                return rule.system_role, rule.permissions or DEFAULT_ROLE_PERMISSIONS.get(rule.system_role, [])
+            if rule.specific_role_id:
+                continue
             if rule.min_roblox_rank and roblox_rank >= rule.min_roblox_rank:
                 if rule.max_roblox_rank is None or roblox_rank <= rule.max_roblox_rank:
                     return rule.system_role, rule.permissions or DEFAULT_ROLE_PERMISSIONS.get(rule.system_role, [])
@@ -296,6 +302,15 @@ class RobloxOAuthService:
                         "role_name": g["role_name"],
                         "rank": g["rank"],
                     })
+
+        # 3. Prune stale GroupMember records for groups the user is no longer in on Roblox
+        active_group_ids = {g["group_id"] for g in registered_groups_info}
+        existing_memberships = session.exec(
+            select(GroupMember).where(GroupMember.user_id == user.id)
+        ).all()
+        for existing_gm in existing_memberships:
+            if existing_gm.group_id not in active_group_ids:
+                session.delete(existing_gm)
 
         session.commit()
         return user, registered_groups_info, unregistered_groups_info

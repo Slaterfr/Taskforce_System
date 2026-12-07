@@ -10,6 +10,7 @@ import logging
 _logger = logging.getLogger(__name__)
 
 from services import ac_service, member_service
+from database.engine import db_session
 from utils.api_auth import verify_api_key, log_api_access
 from typing import Optional, List, Dict, Any
 from config import settings
@@ -75,6 +76,12 @@ def send_discord_notification(message: str, title: str = "TF System Notification
     if target_channel and bot_token:
         clean_cid = str(target_channel).strip()
         if clean_cid.startswith("http"):
+            if not (
+                clean_cid.startswith("https://discord.com/api/webhooks/")
+                or clean_cid.startswith("https://discordapp.com/api/webhooks/")
+            ):
+                _logger.warning(f"Rejected non-Discord webhook URL for tenant {t_id}")
+                return False
             target_url = clean_cid
             headers = {"Content-Type": "application/json"}
         else:
@@ -91,8 +98,8 @@ def send_discord_notification(message: str, title: str = "TF System Notification
         except Exception as e:
             _logger.error(f"Failed to send direct Discord channel notification: {e}")
 
-    # 2. Webhook URL fallback
-    if webhook_url:
+    # 2. Global webhook fallback ONLY for primary legacy tenant (ID 1) to prevent cross-tenant leakage
+    if webhook_url and (t_id is None or t_id == 1):
         try:
             response = requests.post(webhook_url, json=payload, timeout=10)
             response.raise_for_status()
@@ -369,16 +376,6 @@ async def get_member(request: Request, member_id: int):
         }, status_code=500)
 
 
-    except Exception as e:
-        _logger.error(f"Error searching members: {e}", exc_info=True)
-        log_api_access(request, '/members/search', 'GET', success=False, response_code=500)
-        return JSONResponse({
-            'success': False,
-            'error': 'server_error',
-            'message': f'Error searching members: {str(e)}'
-        }, status_code=500)
-
-
 @router.patch('/members/{member_id}/rank', dependencies=[Depends(verify_api_key)])
 async def update_member_rank(request: Request, member_id: int):
     """
@@ -488,7 +485,7 @@ async def update_member_rank(request: Request, member_id: int):
         }, status_code=200)
         
     except Exception as e:
-        db.session.rollback()
+        db_session().rollback()
         _logger.error(f"Error updating rank for member {member_id}: {e}", exc_info=True)
         log_api_access(request, f'/members/{member_id}/rank', 'PATCH', 
                       data.get('discord_user_id'), False, 500)
@@ -579,7 +576,7 @@ async def add_member(request: Request):
         }, status_code=201)
         
     except Exception as e:
-        db.session.rollback()
+        db_session().rollback()
         _logger.error(f"Error adding member: {e}", exc_info=True)
         log_api_access(request, '/members', 'POST', data.get('discord_user_id'), False, 500)
         return JSONResponse({
@@ -640,7 +637,7 @@ async def remove_member(request: Request, member_id: int):
         }, status_code=200)
         
     except Exception as e:
-        db.session.rollback()
+        db_session().rollback()
         _logger.error(f"Error removing member {member_id}: {e}", exc_info=True)
         log_api_access(request, f'/members/{member_id}', 'DELETE', 
                       data.get('discord_user_id'), False, 500)
@@ -865,6 +862,12 @@ async def log_activity(request: Request,):
                     'error': 'limited_activity_exists',
                     'message': f'Limited activity "{activity_type}" already logged for this period',
                 }, status_code=400)
+            log_api_access(request, '/activity', 'POST', discord_user_id, False, 400)
+            return JSONResponse({
+                'success': False,
+                'error': error or 'log_failed',
+                'message': result.get('message', 'Failed to log activity'),
+            }, status_code=400)
 
         member = result['member']
         quantity = result['count']
@@ -904,7 +907,7 @@ async def log_activity(request: Request,):
         }, status_code=201)
 
     except Exception as e:
-        db.session.rollback()
+        db_session().rollback()
         _logger.error(f"Error logging activity: {e}", exc_info=True)
         log_api_access(request, '/activity', 'POST', data.get('discord_user_id'), False, 500)
         return JSONResponse({
@@ -1034,7 +1037,7 @@ async def remove_activity(request: Request, activity_id: int):
         }, status_code=200)
 
     except Exception as e:
-        db.session.rollback()
+        db_session().rollback()
         _logger.error(f"Error removing activity: {e}", exc_info=True)
         log_api_access(request, '/activity/{id}', 'DELETE', data.get('discord_user_id'), False, 500)
         return JSONResponse({
@@ -1180,7 +1183,7 @@ async def remove_activities_by_type(request: Request, member_id: int):
         }, status_code=200)
 
     except Exception as e:
-        db.session.rollback()
+        db_session().rollback()
         _logger.error(
             f'Error bulk-removing activities for member {member_id}: {e}', exc_info=True
         )

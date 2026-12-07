@@ -26,14 +26,18 @@ router = APIRouter(tags=["Roblox OAuth & Group Portal"])
 async def roblox_login(request: Request):
     """Initiate Roblox OAuth2 authorization code flow."""
     if not settings.ROBLOX_CLIENT_ID or not settings.ROBLOX_CLIENT_SECRET:
-        flash(request, "Roblox OAuth credentials not configured in .env. Using Developer Portal mode.", "info")
-        return RedirectResponse(url="/auth/dev/login", status_code=303)
+        if settings.DEV_MODE:
+            flash(request, "Roblox OAuth credentials not configured in .env. Using Developer Portal mode.", "info")
+            return RedirectResponse(url="/auth/dev/login", status_code=303)
+        flash(request, "Roblox OAuth is not configured on this server.", "error")
+        return RedirectResponse(url="/", status_code=303)
 
-    # Use a signed JWT token as state so it can be verified stateless across domains/ports without relying on session cookies
+    # Signed JWT state with cryptographic nonce bound to session/cookie
     from datetime import datetime, timedelta
     import jwt
     state_payload = {
         "purpose": "roblox_oauth",
+        "nonce": secrets.token_urlsafe(24),
         "exp": datetime.utcnow() + timedelta(minutes=15),
     }
     state = jwt.encode(state_payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
@@ -42,7 +46,14 @@ async def roblox_login(request: Request):
     auth_url = RobloxOAuthService.get_authorization_url(state=state)
     print(f"[Roblox OAuth] Redirecting to authorization URL: {auth_url}")
     response = RedirectResponse(url=auth_url, status_code=303)
-    response.set_cookie("oauth_state", state, max_age=900, httponly=True, samesite="lax")
+    response.set_cookie(
+        "oauth_state",
+        state,
+        max_age=900,
+        httponly=True,
+        secure=settings.SECURE_COOKIES,
+        samesite="lax",
+    )
     return response
 
 
@@ -62,12 +73,10 @@ async def roblox_callback(
         flash(request, f"Roblox login error: {error}", "error")
         return RedirectResponse(url="/", status_code=303)
 
-    # Verify state: check signed JWT state or session/cookie
+    # Verify state: require cryptographic match against session/cookie to prevent Login CSRF
     is_state_valid = False
     saved_state = request.session.pop("oauth_state", None) or request.cookies.get("oauth_state")
-    if state and saved_state and state == saved_state:
-        is_state_valid = True
-    elif state:
+    if state and saved_state and secrets.compare_digest(state, saved_state):
         try:
             import jwt
             payload = jwt.decode(state, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
@@ -127,9 +136,11 @@ async def roblox_callback(
             key="tf_user_token",
             value=user_jwt,
             httponly=True,
+            secure=settings.SECURE_COOKIES,
             samesite="lax",
             max_age=604800,  # 7 days
         )
+        response.delete_cookie("oauth_state")
         request.session["roblox_username"] = user.roblox_username
         request.session["roblox_id"] = user.roblox_id
         flash(request, f"Welcome, {user.display_name or user.roblox_username}!", "success")
@@ -147,7 +158,10 @@ async def roblox_callback(
 
 @router.api_route("/auth/dev/login", methods=["GET", "POST"])
 async def dev_login(request: Request, session: Session = Depends(get_session)):
-    """Developer / Testing login portal to simulate Roblox OAuth and multi-tenant accounts."""
+    """Developer / Testing login portal — strictly disabled unless DEV_MODE=true."""
+    if not settings.DEV_MODE:
+        raise HTTPException(status_code=404, detail="Not Found")
+
     if request.method == "POST":
         form = await request.form()
         roblox_id = form.get("roblox_id", "12345678").strip()
@@ -155,14 +169,14 @@ async def dev_login(request: Request, session: Session = Depends(get_session)):
         rank = int(form.get("rank", 250))
         group_id_to_join = int(form.get("group_id", 1))
 
-        # Upsert dev user
+        # Upsert dev user (do NOT auto-grant superadmin)
         user = session.exec(select(User).where(User.roblox_id == roblox_id)).first()
         if not user:
             user = User(
                 roblox_id=roblox_id,
                 roblox_username=username,
                 display_name=username,
-                is_superadmin=True,
+                is_superadmin=False,
             )
             session.add(user)
             session.flush()
@@ -215,7 +229,14 @@ async def dev_login(request: Request, session: Session = Depends(get_session)):
         )
 
         response = RedirectResponse(url="/portal/select-group", status_code=303)
-        response.set_cookie(key="tf_user_token", value=user_jwt, httponly=True, samesite="lax", max_age=604800)
+        response.set_cookie(
+            key="tf_user_token",
+            value=user_jwt,
+            httponly=True,
+            secure=settings.SECURE_COOKIES,
+            samesite="lax",
+            max_age=604800,
+        )
         request.session["roblox_username"] = user.roblox_username
         request.session["roblox_id"] = user.roblox_id
         flash(request, f"Logged in as {username} (Dev Mode)", "success")
@@ -346,6 +367,7 @@ async def enter_group(group_id: int, request: Request, session: Session = Depend
         key="tf_tenant_token",
         value=tenant_jwt,
         httponly=True,
+        secure=settings.SECURE_COOKIES,
         samesite="lax",
         max_age=604800,  # 7 days
     )
@@ -374,13 +396,49 @@ async def register_new_group(
         return RedirectResponse(url="/auth/roblox/login", status_code=303)
 
     user_id = user_payload["user_id"]
+    roblox_id = str(user_payload.get("roblox_id", ""))
     clean_gid = roblox_group_id.strip()
+
+    if not clean_gid.isdigit():
+        flash(request, "Invalid Roblox Group ID. Please enter numeric digits only.", "error")
+        return RedirectResponse(url="/portal/select-group", status_code=303)
 
     # Check if group is already registered
     existing = session.exec(select(Group).where(Group.roblox_group_id == clean_gid)).first()
     if existing:
         flash(request, f"Roblox group {clean_gid} is already registered as '{existing.name}'.", "warning")
         return RedirectResponse(url="/portal/select-group", status_code=303)
+
+    # Verify the authenticated user owns or holds High Command rank (>= 250) in the Roblox group
+    user_obj = session.exec(select(User).where(User.id == user_id)).first()
+    verified_rank = 255
+    verified_role_name = "Owner"
+    if not (user_obj and user_obj.is_superadmin) and not settings.DEV_MODE:
+        try:
+            live_groups = await RobloxOAuthService.get_user_roblox_groups(roblox_id)
+        except Exception as e:
+            flash(request, f"Could not verify Roblox group ownership: {e}", "error")
+            return RedirectResponse(url="/portal/select-group", status_code=303)
+
+        matched_entry = None
+        for entry in live_groups:
+            if str(entry.get("roblox_group_id", "")) == clean_gid:
+                matched_entry = entry
+                break
+
+        if not matched_entry:
+            flash(request, "You must be an owner or high-ranking administrator (rank 250+) of this Roblox group to register it.", "error")
+            return RedirectResponse(url="/portal/select-group", status_code=303)
+
+        verified_rank = int(matched_entry.get("rank", 0) or 0)
+        verified_role_name = matched_entry.get("role_name", "Owner")
+        if verified_rank < 250:
+            flash(
+                request,
+                f"Group registration requires Roblox rank 250+ (your current rank in group {clean_gid} is {verified_rank}: {verified_role_name}).",
+                "error",
+            )
+            return RedirectResponse(url="/portal/select-group", status_code=303)
 
     # Create new Group
     new_group = Group(
@@ -398,8 +456,8 @@ async def register_new_group(
     creator_member = GroupMember(
         group_id=new_group.id,
         user_id=user_id,
-        roblox_role_name="Owner",
-        roblox_rank=255,
+        roblox_role_name=verified_role_name,
+        roblox_rank=verified_rank,
         system_role="admin",
     )
     session.add(creator_member)
@@ -441,7 +499,12 @@ async def register_new_group(
         from utils.roblox_sync import sync_from_roblox
         sync_res = sync_from_roblox(tenant_id=new_group.id, roblox_group_id=new_group.roblox_group_id)
         if sync_res.get("success"):
-            flash(request, f"Synced {sync_res.get('roles_mapped', 0)} ranks and initial members from Roblox.", "info")
+            stats = sync_res.get("stats", {})
+            flash(
+                request,
+                f"Synced {stats.get('roles_mapped', 0)} ranks and {stats.get('added', 0)} initial members from Roblox.",
+                "info",
+            )
     except Exception as e:
         print(f"[Group Onboarding] Initial sync for group {new_group.id} ({clean_gid}) non-fatal error: {e}")
 

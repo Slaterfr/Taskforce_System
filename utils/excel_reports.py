@@ -358,7 +358,7 @@ def generate_ac_workbook_bytes(period_id: int = None) -> (BytesIO, str):
     Returns (BytesIO, filename).
     """
     if period_id:
-        period = db_session().get(ACPeriod, period_id)
+        period = db_session().exec(select(ACPeriod).where(ACPeriod.id == period_id)).first()
     else:
         period = db_session().exec(select(ACPeriod).filter_by(is_active=True)).first()
 
@@ -391,7 +391,7 @@ def merge_into_uploaded_workbook_bytes(uploaded_file_stream, period_id: int = No
         wb.remove(wb.active)
 
     if period_id:
-        period = db_session().get(ACPeriod, period_id)
+        period = db_session().exec(select(ACPeriod).where(ACPeriod.id == period_id)).first()
     else:
         period = db_session().exec(select(ACPeriod).filter_by(is_active=True)).first()
 

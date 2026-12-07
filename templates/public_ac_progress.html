@@ -8,8 +8,17 @@
 {% set current_period = current_period|default(None) %}
 {% set total_members = member_progress|length %}
 {% set passed_members = member_progress|selectattr('status', 'equalto', 'Passed')|list|length %}
-{% set protected_members = member_progress|selectattr('is_protected')|list|length %}
-{% set at_risk = member_progress|rejectattr('is_protected')|selectattr('percentage', 'lt', 50)|list|length %}
+{% set protected_members = namespace(count=0) %}
+{% set at_risk_ns = namespace(count=0) %}
+{% for mp in member_progress %}
+  {% if mp.is_protected or mp.is_exempt %}
+    {% set protected_members.count = protected_members.count + 1 %}
+  {% elif mp.percentage < 50 %}
+    {% set at_risk_ns.count = at_risk_ns.count + 1 %}
+  {% endif %}
+{% endfor %}
+{% set protected_members = protected_members.count %}
+{% set at_risk = at_risk_ns.count %}
 
 {% call nx_page_header(
     title="Activity Check & Quota Standings",

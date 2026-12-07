@@ -5,6 +5,7 @@ from utils.flash import flash
 from database.ac_constants import ACTIVITY_TYPES
 from services import ac_service, member_service
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 from database.engine import engine
 from database.tenant_models import Group
@@ -26,14 +27,17 @@ async def landing_page(request: Request):
     active_group_id = (ctx or {}).get("group_id") or request.session.get("tenant_id")
     roblox_username = (ctx or {}).get("roblox_username") or request.session.get("roblox_username")
 
-    # Quick metrics for display
+    # Quick metrics for display using SQL COUNT(*) instead of loading all rows
     try:
         with Session(engine) as session:
-            total_sectors = len(session.exec(select(Group).where(Group.is_active == True)).all())
-            total_operatives = len(session.exec(select(Member).where(Member.is_active == True), execution_options={"skip_tenant_filter": True}).all())
+            total_sectors = session.exec(select(func.count(Group.id)).where(Group.is_active == True)).one()
+            total_operatives = session.exec(
+                select(func.count(Member.id)).where(Member.is_active == True),
+                execution_options={"skip_tenant_filter": True},
+            ).one()
     except Exception:
-        total_sectors = 2
-        total_operatives = 902
+        total_sectors = 0
+        total_operatives = 0
 
     return templates.TemplateResponse(
         'landing.html',
@@ -87,16 +91,21 @@ async def public_roster_redirect(request: Request):
 
 @router.get('/public/member/{member_id}')
 async def public_member(request: Request, member_id):
-    """Public read-only member view (limited data)"""
+    """Read-only member view scoped strictly to the authenticated sector."""
     ctx = getattr(request.state, "tenant_context", None)
     if not ctx:
         ctx = extract_tenant_context(request)
     tenant_id = request.session.get("tenant_id") or (ctx or {}).get("group_id")
-    if tenant_id:
-        set_tenant_context(tenant_id)
+    if not tenant_id:
+        if request.cookies.get("tf_user_token"):
+            flash(request, "Please select an active sector first to view operative profiles.", "info")
+            return RedirectResponse(url="/portal/select-group", status_code=303)
+        flash(request, "Authentication required: Please log in with Roblox to view operative profiles.", "info")
+        return RedirectResponse(url="/auth/roblox/login", status_code=303)
 
+    set_tenant_context(tenant_id)
     data = member_service.get_public_member_data(member_id)
-    if not data:
+    if not data or getattr(data['member'], 'tenant_id', None) != tenant_id:
         raise HTTPException(status_code=404, detail='Not Found')
     return templates.TemplateResponse(
         'public_member.html',
@@ -110,8 +119,21 @@ async def public_member(request: Request, member_id):
 
 @router.get('/ac_progress')
 async def public_ac_progress(request: Request):
+    """AC Progress view scoped strictly to the authenticated sector."""
+    ctx = getattr(request.state, "tenant_context", None)
+    if not ctx:
+        ctx = extract_tenant_context(request)
+    tenant_id = request.session.get("tenant_id") or (ctx or {}).get("group_id")
+    if not tenant_id:
+        if request.cookies.get("tf_user_token"):
+            flash(request, "Please select an active sector first to view AC progress.", "info")
+            return RedirectResponse(url="/portal/select-group", status_code=303)
+        flash(request, "Authentication required: Please log in with Roblox to view sector AC progress.", "info")
+        return RedirectResponse(url="/auth/roblox/login", status_code=303)
+
+    set_tenant_context(tenant_id)
     current_period = ac_service.get_active_period()
-    act_types = ac_service.get_activity_types_map()
+    act_types = ac_service.get_activity_types_map(tenant_id=tenant_id)
     if not current_period:
         return templates.TemplateResponse('public_ac_progress.html', {"request": request,
                              "current_period":None,

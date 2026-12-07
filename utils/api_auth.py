@@ -38,8 +38,18 @@ async def verify_api_key(request: Request):
         logger.warning(f"Invalid API key attempt from {request.client.host if request.client else 'unknown'}")
         raise HTTPException(status_code=401, detail='Invalid API key')
 
-    # Resolve target tenant (default to 1 for backwards compatibility)
-    tenant_id = 1
+    # Enforce per-client rate limiting
+    client_id = hashlib.sha256(api_key.encode()).hexdigest()[:16]
+    max_req = getattr(settings, 'API_RATE_LIMIT', 100)
+    is_allowed, rate_info = check_rate_limit(client_id, max_requests=max_req, window_seconds=60)
+    if not is_allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({rate_info['limit']} requests/min). Try again shortly.",
+        )
+
+    # Resolve target tenant explicitly; NEVER silently fall back to Tenant 1 for unknown external IDs
+    tenant_id = None
     x_group_id = request.headers.get("X-Group-ID") or request.query_params.get("group_id")
     x_roblox_group_id = request.headers.get("X-Roblox-Group-ID") or request.query_params.get("roblox_group_id")
     x_discord_group_id = (
@@ -53,29 +63,28 @@ async def verify_api_key(request: Request):
         try:
             tenant_id = int(x_group_id)
         except ValueError:
-            pass
+            raise HTTPException(status_code=400, detail=f"Invalid X-Group-ID header: {x_group_id}")
     elif x_roblox_group_id:
-        try:
-            from database.tenant_models import Group
-            from database.engine import get_session
-            from sqlmodel import select
-            with next(get_session()) as session:
-                grp = session.exec(select(Group).where(Group.roblox_group_id == str(x_roblox_group_id))).first()
-                if grp:
-                    tenant_id = grp.id
-        except Exception as e:
-            logger.warning(f"Failed to lookup group by roblox_group_id {x_roblox_group_id}: {e}")
+        from database.tenant_models import Group
+        from database.engine import get_session
+        from sqlmodel import select
+        with next(get_session()) as session:
+            grp = session.exec(select(Group).where(Group.roblox_group_id == str(x_roblox_group_id))).first()
+            if not grp:
+                raise HTTPException(status_code=404, detail=f"No registered sector found for Roblox group {x_roblox_group_id}")
+            tenant_id = grp.id
     elif x_discord_group_id:
-        try:
-            from database.tenant_models import Group
-            from database.engine import get_session
-            from sqlmodel import select
-            with next(get_session()) as session:
-                grp = session.exec(select(Group).where(Group.discord_group_id == str(x_discord_group_id))).first()
-                if grp:
-                    tenant_id = grp.id
-        except Exception as e:
-            logger.warning(f"Failed to lookup group by discord_group_id {x_discord_group_id}: {e}")
+        from database.tenant_models import Group
+        from database.engine import get_session
+        from sqlmodel import select
+        with next(get_session()) as session:
+            grp = session.exec(select(Group).where(Group.discord_group_id == str(x_discord_group_id))).first()
+            if not grp:
+                raise HTTPException(status_code=404, detail=f"No registered sector found for Discord server {x_discord_group_id}")
+            tenant_id = grp.id
+    else:
+        # Legacy single-tenant caller sending no tenant header
+        tenant_id = 1
 
     from utils.tenant_context import set_tenant_context
     set_tenant_context(

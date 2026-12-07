@@ -28,7 +28,11 @@ from utils.flash import get_flashed_messages
 from config import settings
 
 templates.env.globals['get_flashed_messages'] = get_flashed_messages
-templates.env.globals['config'] = settings
+# Expose ONLY non-secret public display settings to templates (never SECRET_KEY / cookies / API keys)
+templates.env.globals['config'] = {
+    'ROBLOX_SYNC_ENABLED': settings.ROBLOX_SYNC_ENABLED,
+    'DEV_MODE': settings.DEV_MODE,
+}
 
 original_TemplateResponse = templates.TemplateResponse
 
@@ -67,26 +71,8 @@ def custom_TemplateResponse(name, context, *args, **kwargs):
             return url_for(request, route_name, **path_params)
         context['url_for'] = safe_url_for
 
-        # Theme Resolution:
-        # Platform-level landing, portal and compliance pages must ALWAYS use the default Nexus theme ('neon_purple')
-        # They should NEVER inherit a specific sector's theme.
-        if name in ['landing.html', 'privacy.html', 'terms.html', 'portal/select_group.html', 'portal/dev_login.html']:
-            context['current_theme'] = 'neon_purple'
-        else:
-            group_id = session.get("tenant_id") or (ctx or {}).get("group_id") or 1
-            current_theme = session.get("group_theme")
-            if not current_theme:
-                from database.engine import engine
-                from sqlmodel import Session as DbSession
-                from database.tenant_models import Group
-                try:
-                    with DbSession(engine) as db:
-                        grp = db.get(Group, group_id)
-                        if grp:
-                            current_theme = grp.get_settings_dict().get("theme")
-                except Exception:
-                    pass
-            context['current_theme'] = current_theme or "neon_purple"
+        # Standardized Nexus Tactical Operations Theme (retired legacy 8-theme DB query)
+        context['current_theme'] = 'nexus'
 
     return original_TemplateResponse(name, context, *args, **kwargs)
 

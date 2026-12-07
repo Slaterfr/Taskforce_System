@@ -80,14 +80,21 @@ async def edit_ac_period(request: Request):
 async def finalize_period(request: Request):
     """
     Finalize the current AC period:
-    1. Capture all member statistics for the period
-    2. Mark period as finalized
-    3. Redirect to title rewards page
+    1. Mark period as finalized
+    2. Redirect to title rewards page
     """
+    from database.engine import db_session
     current_period = ac_service.get_active_period()
     if not current_period:
         flash(request, 'No active AC period to finalize', 'error')
         return RedirectResponse(url_for(request, 'ac_dashboard'), status_code=303)
+
+    current_period.is_finalized = True
+    db_session().add(current_period)
+    db_session().commit()
+
+    flash(request, f"Period '{current_period.period_name}' has been finalized.", 'success')
+    return RedirectResponse(url_for(request, 'title_rewards'), status_code=303)
 
 
 @router.api_route('/clear_all_activities', methods=['POST'])
@@ -113,8 +120,7 @@ async def clear_monthly_entries(request: Request):
     deleted_count = ac_service.clear_all_monthly_entries(tenant_id=tenant_id)
     
     flash(request, f'Successfully deleted {deleted_count} accumulated monthly entries. Monthly title standings have been reset.', 'success')
-    referer = request.headers.get("referer") or url_for(request, 'title_rewards')
-    return RedirectResponse(referer, status_code=303)
+    return RedirectResponse(url_for(request, 'title_rewards'), status_code=303)
 
 
 @router.api_route('/clear_titles', methods=['POST'])
@@ -125,8 +131,7 @@ async def clear_titles(request: Request):
     deleted_count = ac_service.clear_all_monthly_entries(tenant_id=tenant_id)
     
     flash(request, f'Cleared {deleted_count} title tracking entries. Monthly activity history reset.', 'success')
-    referer = request.headers.get("referer") or url_for(request, 'title_rewards')
-    return RedirectResponse(referer, status_code=303)
+    return RedirectResponse(url_for(request, 'title_rewards'), status_code=303)
 
 
 @router.get('/title_rewards')
@@ -155,23 +160,32 @@ async def title_rewards(request: Request):
 @hct_required
 async def send_title_webhook(request: Request):
     """Send title rewards message to Discord webhook"""
-    webhook_url = (await request.form()).get('webhook_url', '').strip()
-    message = (await request.form()).get('message', '').strip()
-    
+    form = await request.form()
+    webhook_url = (form.get('webhook_url') or '').strip()
+    message = (form.get('message') or '').strip()
+
     if not webhook_url or not message:
         flash(request, 'Webhook URL and message are required', 'error')
         return RedirectResponse(url_for(request, 'title_rewards'), status_code=303)
-    
+
+    # Prevent SSRF: only allow official Discord webhook URLs
+    if not (
+        webhook_url.startswith("https://discord.com/api/webhooks/")
+        or webhook_url.startswith("https://discordapp.com/api/webhooks/")
+    ):
+        flash(request, 'Invalid webhook URL. Must be an official https://discord.com/api/webhooks/... URL.', 'error')
+        return RedirectResponse(url_for(request, 'title_rewards'), status_code=303)
+
     current_period = ac_service.get_active_period()
     period_name = current_period.period_name if current_period else 'Current Period'
-    
+
     success = send_discord_webhook(webhook_url, message, f"Title Rewards - {period_name}")
-    
+
     if success:
         flash(request, 'Title rewards sent to Discord successfully!', 'success')
     else:
         flash(request, 'Failed to send to Discord. Please check your webhook URL.', 'error')
-    
+
     return RedirectResponse(url_for(request, 'title_rewards'), status_code=303)
 
 
@@ -179,34 +193,60 @@ async def send_title_webhook(request: Request):
 @hct_required
 async def log_ac_activity(request: Request):
     current_period = ac_service.get_active_period()
+    is_ajax = (
+        request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+        or "application/json" in request.headers.get("content-type", "")
+    )
     if not current_period:
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        if is_ajax:
             return JSONResponse({'success': False, 'message': 'no_active_period'}, status_code=400)
         flash(request, 'No active AC period. Please create one first.', 'error')
         return RedirectResponse(url_for(request, 'ac_dashboard'), status_code=303)
 
     if request.method == 'POST':
-        data = (await request.json()) or (await request.form())
-        activity_date = datetime.strptime(data.get('activity_date'), '%Y-%m-%d')
+        if "application/json" in request.headers.get("content-type", ""):
+            data = await request.json()
+        else:
+            data = await request.form()
+
+        raw_date = data.get('activity_date')
+        try:
+            activity_date = datetime.strptime(raw_date, '%Y-%m-%d') if raw_date else datetime.utcnow()
+        except ValueError:
+            if is_ajax:
+                return JSONResponse({'success': False, 'message': 'Invalid activity_date format (expected YYYY-MM-DD)'}, status_code=400)
+            flash(request, 'Invalid date format.', 'error')
+            return RedirectResponse(url_for(request, 'log_ac_activity'), status_code=303)
+
+        actor = (
+            data.get('logged_by')
+            or request.session.get('roblox_username')
+            or request.session.get('staff_username')
+            or 'HC Team'
+        )
 
         result = ac_service.log_activity(
-            data.get('member_id'),
+            int(data.get('member_id')),
             data.get('activity_type'),
             activity_date=activity_date,
             description=data.get('description'),
-            logged_by=data.get('logged_by') or 'HC Team',
+            logged_by=actor,
             quantity=data.get('quantity', 1),
             period=current_period,
             validate_activity_type=False,
         )
 
         if not result['success']:
+            err_msg = result.get('message') or 'Failed to log activity'
             if result.get('error') == 'limited_activity_exists':
-                flash(request, 'Limited activity already logged for this period', 'error')
+                err_msg = 'Limited activity already logged for this period'
+            if is_ajax:
+                return JSONResponse({'success': False, 'error': result.get('error'), 'message': err_msg}, status_code=400)
+            flash(request, err_msg, 'error')
             return RedirectResponse(url_for(request, 'log_ac_activity'), status_code=303)
 
         quantity = result['count']
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or ("application/json" in request.headers.get("content-type", "")):
+        if is_ajax:
             return JSONResponse(content={
                 'success': True,
                 'activity_ids': result['activity_ids'],
@@ -215,16 +255,26 @@ async def log_ac_activity(request: Request):
 
         activity_type = data.get('activity_type')
         flash(
+            request,
             f'Successfully logged {quantity} {activity_type} activit{"ies" if quantity > 1 else "y"}',
             'success',
         )
         return RedirectResponse(url_for(request, 'ac_dashboard'), status_code=303)
 
     members_with_quota = ac_service.get_members_with_quota()
-    return templates.TemplateResponse('ac/log_activity.html', {"request": request,
-                           "members":members_with_quota,
-                           "activity_types":ac_service.get_activity_types_map(),
-                           "current_period":current_period})
+    selected_member_id = None
+    if request.query_params.get('member_id'):
+        try:
+            selected_member_id = int(request.query_params.get('member_id'))
+        except ValueError:
+            selected_member_id = None
+    return templates.TemplateResponse('ac/log_activity.html', {
+        "request": request,
+        "members": members_with_quota,
+        "activity_types": ac_service.get_activity_types_map(),
+        "current_period": current_period,
+        "selected_member_id": selected_member_id,
+    })
 
 
 @router.api_route('/quick_log', methods=['GET'])
@@ -355,16 +405,27 @@ async def quick_log_exempt(request: Request):
 @router.api_route('/export_excel', methods=['GET', 'POST'])
 @hct_required
 async def export_ac_excel(request: Request):
+    from io import BytesIO
     period_id = (int(request.query_params.get('period_id')) if request.query_params.get('period_id') else None)
-    if request.method == 'POST' and 'workbook' in request.files:
-        uploaded = request.files['workbook']
-        if uploaded.filename == '':
+    if request.method == 'POST':
+        form = await request.form()
+        uploaded = form.get('workbook')
+        if not uploaded or not getattr(uploaded, 'filename', ''):
             flash(request, 'No workbook uploaded', 'error')
             return RedirectResponse(url_for(request, 'ac_dashboard'), status_code=303)
-        merged_io, filename = merge_into_uploaded_workbook_bytes(uploaded.stream, period_id=period_id)
-        return StreamingResponse(merged_io, media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', headers={'Content-Disposition': f'attachment; filename={filename}'})
+        raw_bytes = await uploaded.read()
+        merged_io, filename = merge_into_uploaded_workbook_bytes(BytesIO(raw_bytes), period_id=period_id)
+        return StreamingResponse(
+            merged_io,
+            media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers={'Content-Disposition': f'attachment; filename={filename}'},
+        )
     out_io, filename = generate_ac_workbook_bytes(period_id=period_id)
-    return StreamingResponse(out_io, media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', headers={'Content-Disposition': f'attachment; filename={filename}'})
+    return StreamingResponse(
+        out_io,
+        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={'Content-Disposition': f'attachment; filename={filename}'},
+    )
 
 
 # Replace ac_member_detail route with aggregation + detailed list (keeps delete buttons for staff)
@@ -424,7 +485,8 @@ async def delete_ac_activity(request: Request, activity_id):
 @router.api_route('/member/{member_id}/clear_activities', methods=['POST'])
 @hct_required
 async def clear_member_activities(request: Request, member_id):
-    period_id = int((await request.form()).get('period_id')) if (await request.form()).get('period_id') else None
+    form = await request.form()
+    period_id = int(form.get('period_id')) if form.get('period_id') else None
     if not period_id:
         active = ac_service.get_active_period()
         period_id = active.id if active else None

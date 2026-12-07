@@ -235,6 +235,7 @@ async def update_group_identity(
                 key="tf_tenant_token",
                 value=new_jwt,
                 httponly=True,
+                secure=settings.SECURE_COOKIES,
                 samesite="lax",
                 max_age=43200,
             )
@@ -385,7 +386,13 @@ async def sync_group_ranks(request: Request):
     try:
         sync_res = sync_from_roblox(tenant_id=tenant_id)
         if sync_res.get("success"):
-            flash(request, f"Ranks and members synchronized with Roblox! ({sync_res.get('members_synced', 0)} personnel verified)", "success")
+            stats = sync_res.get("stats", {})
+            total_verified = stats.get("added", 0) + stats.get("updated", 0)
+            flash(
+                request,
+                f"Ranks and members synchronized with Roblox! ({stats.get('roles_mapped', 0)} ranks mapped, {total_verified} personnel updated)",
+                "success",
+            )
         else:
             flash(request, f"Sync completed: {sync_res.get('message', 'Done')}", "info")
     except Exception as e:

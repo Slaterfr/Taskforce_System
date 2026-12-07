@@ -370,8 +370,8 @@ def add_or_update_rank_mapping(system_rank, roblox_role_id, roblox_role_name=Non
 
 
 def delete_rank_mapping(mapping_id):
-    """Delete a rank mapping by ID."""
-    mapping = db_session().get(RankMapping, mapping_id)
+    """Delete a rank mapping by ID (tenant-scoped)."""
+    mapping = db_session().exec(select(RankMapping).where(RankMapping.id == mapping_id)).first()
     if mapping:
         db_session().delete(mapping)
         db_session().commit()
@@ -380,8 +380,8 @@ def delete_rank_mapping(mapping_id):
 
 
 def toggle_rank_mapping(mapping_id):
-    """Toggle is_active on a rank mapping."""
-    mapping = db_session().get(RankMapping, mapping_id)
+    """Toggle is_active on a rank mapping (tenant-scoped)."""
+    mapping = db_session().exec(select(RankMapping).where(RankMapping.id == mapping_id)).first()
     if mapping:
         mapping.is_active = not mapping.is_active
         mapping.last_updated = datetime.utcnow()

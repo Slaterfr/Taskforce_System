@@ -52,11 +52,12 @@ def get_roblox_api(group_id: Optional[int] = None, roblox_group_id: Optional[str
     except Exception as e:
         logger.warning(f"Error fetching group/cookie for tenant {effective_group_id}: {e}")
 
-    # Fallback to .env settings if not set in database
-    if not cookie:
-        cookie = getattr(settings, 'ROBLOX_COOKIE', None)
-    if not target_roblox_group_id:
-        target_roblox_group_id = getattr(settings, 'ROBLOX_GROUP_ID', None)
+    # Only allow .env fallback cookie/group for legacy primary tenant (ID 1) to prevent cross-tenant credential leakage
+    if effective_group_id == 1:
+        if not cookie:
+            cookie = getattr(settings, 'ROBLOX_COOKIE', None)
+        if not target_roblox_group_id:
+            target_roblox_group_id = getattr(settings, 'ROBLOX_GROUP_ID', None)
 
     if not target_roblox_group_id:
         logger.warning("Roblox API not configured: missing Roblox Group ID")

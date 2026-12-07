@@ -31,10 +31,16 @@ TENANT_SCOPED_MODELS = [
 
 
 
+_raw_db_url = settings.DATABASE_URL
+if _raw_db_url.startswith("postgres://"):
+    _raw_db_url = _raw_db_url.replace("postgres://", "postgresql://", 1)
+
+_is_sqlite = _raw_db_url.startswith("sqlite")
 engine = create_engine(
-    settings.DATABASE_URL,
+    _raw_db_url,
     echo=False,
-    connect_args={"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {},
+    pool_pre_ping=not _is_sqlite,
+    connect_args={"check_same_thread": False} if _is_sqlite else {},
 )
 
 db_session = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=Session))

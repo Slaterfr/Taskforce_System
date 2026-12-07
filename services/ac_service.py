@@ -7,6 +7,7 @@ from sqlmodel import select, Session
 
 from database.engine import db_session
 from database.models import Member, MonthlyStat
+from utils.tenant_context import get_tenant_id
 from database.ac_constants import (
     ACTIVITY_TYPES,
     AC_QUOTAS,
@@ -29,13 +30,21 @@ from database.ac_models import (
 )
 
 
-def get_activity_types_map(tenant_id: int = 1) -> dict:
+def _resolve_tenant_id(tenant_id: Optional[int] = None) -> int:
+    """Resolve explicit tenant_id or active request context tenant_id."""
+    if tenant_id is not None:
+        return int(tenant_id)
+    return int(get_tenant_id() or 1)
+
+
+def get_activity_types_map(tenant_id: Optional[int] = None) -> dict:
     """Return dict of {name: {'points': float, 'limited': bool, 'description': str}} from DB with constants fallback."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     try:
         session = db_session()
         db_types = session.exec(
             select(ActivityType).where(
-                ActivityType.tenant_id == tenant_id,
+                ActivityType.tenant_id == effective_tenant,
                 ActivityType.is_active == True,
             )
         ).all()
@@ -53,12 +62,13 @@ def get_activity_types_map(tenant_id: int = 1) -> dict:
     return ACTIVITY_TYPES
 
 
-def get_rank_quotas_map(tenant_id: int = 1) -> dict:
+def get_rank_quotas_map(tenant_id: Optional[int] = None) -> dict:
     """Return dict of {rank_name: required_points} from DB with constants fallback."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     try:
         session = db_session()
         db_quotas = session.exec(
-            select(RankQuota).where(RankQuota.tenant_id == tenant_id)
+            select(RankQuota).where(RankQuota.tenant_id == effective_tenant)
         ).all()
         if db_quotas:
             return {q.rank_name: q.required_points for q in db_quotas}
@@ -67,7 +77,7 @@ def get_rank_quotas_map(tenant_id: int = 1) -> dict:
     return AC_QUOTAS
 
 
-def get_member_quota(rank: str, tenant_id: int = 1) -> float:
+def get_member_quota(rank: str, tenant_id: Optional[int] = None) -> float:
     """Get AC quota for a member's rank."""
     quotas = get_rank_quotas_map(tenant_id)
     for r_name, pts in quotas.items():
@@ -76,7 +86,7 @@ def get_member_quota(rank: str, tenant_id: int = 1) -> float:
     return 0.0
 
 
-def get_activity_points(activity_type: str, tenant_id: int = 1) -> float:
+def get_activity_points(activity_type: str, tenant_id: Optional[int] = None) -> float:
     """Get point value for an activity type."""
     types_map = get_activity_types_map(tenant_id)
     for name, data in types_map.items():
@@ -85,7 +95,7 @@ def get_activity_points(activity_type: str, tenant_id: int = 1) -> float:
     return 0.0
 
 
-def is_limited_activity(activity_type: str, tenant_id: int = 1) -> bool:
+def is_limited_activity(activity_type: str, tenant_id: Optional[int] = None) -> bool:
     """Check if activity type is limited to 1 per cycle."""
     types_map = get_activity_types_map(tenant_id)
     for name, data in types_map.items():
@@ -96,10 +106,11 @@ def is_limited_activity(activity_type: str, tenant_id: int = 1) -> bool:
 
 # -- Dynamic Activity Types & Rank Quotas Management -------------------------
 
-def get_all_activity_types(tenant_id: int = 1, include_inactive: bool = True) -> list:
+def get_all_activity_types(tenant_id: Optional[int] = None, include_inactive: bool = True) -> list:
     """Return all ActivityType objects for a tenant, ordered by name."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     session = db_session()
-    stmt = select(ActivityType).where(ActivityType.tenant_id == tenant_id)
+    stmt = select(ActivityType).where(ActivityType.tenant_id == effective_tenant)
     if not include_inactive:
         stmt = stmt.where(ActivityType.is_active == True)
     return session.exec(stmt.order_by(ActivityType.name)).all()
@@ -110,9 +121,10 @@ def create_activity_type(
     points: float,
     is_limited: bool = False,
     description: str = "",
-    tenant_id: int = 1,
+    tenant_id: Optional[int] = None,
 ) -> dict:
     """Create a new activity type."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     name = (name or "").strip()
     if not name:
         return {"success": False, "error": "Name is required"}
@@ -120,7 +132,7 @@ def create_activity_type(
     session = db_session()
     existing = session.exec(
         select(ActivityType).where(
-            ActivityType.tenant_id == tenant_id,
+            ActivityType.tenant_id == effective_tenant,
             func.lower(ActivityType.name) == name.lower(),
         )
     ).first()
@@ -128,7 +140,7 @@ def create_activity_type(
         return {"success": False, "error": f"Activity '{name}' already exists"}
 
     new_type = ActivityType(
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant,
         name=name,
         points=float(points),
         is_limited=bool(is_limited),
@@ -148,14 +160,21 @@ def update_activity_type(
     is_limited: bool,
     description: str,
     is_active: bool = True,
+    tenant_id: Optional[int] = None,
 ) -> dict:
-    """Update an existing activity type."""
+    """Update an existing activity type (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     name = (name or "").strip()
     if not name:
         return {"success": False, "error": "Name is required"}
 
     session = db_session()
-    act = session.get(ActivityType, activity_type_id)
+    act = session.exec(
+        select(ActivityType).where(
+            ActivityType.id == activity_type_id,
+            ActivityType.tenant_id == effective_tenant,
+        )
+    ).first()
     if not act:
         return {"success": False, "error": "Activity type not found"}
 
@@ -180,10 +199,16 @@ def update_activity_type(
     return {"success": True, "activity_type": act}
 
 
-def delete_activity_type(activity_type_id: int) -> dict:
-    """Delete an activity type."""
+def delete_activity_type(activity_type_id: int, tenant_id: Optional[int] = None) -> dict:
+    """Delete an activity type (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     session = db_session()
-    act = session.get(ActivityType, activity_type_id)
+    act = session.exec(
+        select(ActivityType).where(
+            ActivityType.id == activity_type_id,
+            ActivityType.tenant_id == effective_tenant,
+        )
+    ).first()
     if not act:
         return {"success": False, "error": "Activity type not found"}
 
@@ -192,12 +217,13 @@ def delete_activity_type(activity_type_id: int) -> dict:
     return {"success": True}
 
 
-def get_all_rank_quotas(tenant_id: int = 1) -> list:
+def get_all_rank_quotas(tenant_id: Optional[int] = None) -> list:
     """Return all RankQuota objects for a tenant, sorted by quota points descending."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     session = db_session()
     return session.exec(
         select(RankQuota)
-        .where(RankQuota.tenant_id == tenant_id)
+        .where(RankQuota.tenant_id == effective_tenant)
         .order_by(RankQuota.required_points.desc(), RankQuota.rank_name)
     ).all()
 
@@ -205,9 +231,10 @@ def get_all_rank_quotas(tenant_id: int = 1) -> list:
 def create_rank_quota(
     rank_name: str,
     required_points: float,
-    tenant_id: int = 1,
+    tenant_id: Optional[int] = None,
 ) -> dict:
     """Create a new rank quota requirement."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     rank_name = (rank_name or "").strip()
     if not rank_name:
         return {"success": False, "error": "Rank name is required"}
@@ -215,7 +242,7 @@ def create_rank_quota(
     session = db_session()
     existing = session.exec(
         select(RankQuota).where(
-            RankQuota.tenant_id == tenant_id,
+            RankQuota.tenant_id == effective_tenant,
             func.lower(RankQuota.rank_name) == rank_name.lower(),
         )
     ).first()
@@ -223,7 +250,7 @@ def create_rank_quota(
         return {"success": False, "error": f"Quota for rank '{rank_name}' already exists"}
 
     new_quota = RankQuota(
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant,
         rank_name=rank_name,
         required_points=float(required_points),
     )
@@ -237,14 +264,21 @@ def update_rank_quota(
     quota_id: int,
     rank_name: str,
     required_points: float,
+    tenant_id: Optional[int] = None,
 ) -> dict:
-    """Update an existing rank quota requirement."""
+    """Update an existing rank quota requirement (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     rank_name = (rank_name or "").strip()
     if not rank_name:
         return {"success": False, "error": "Rank name is required"}
 
     session = db_session()
-    quota = session.get(RankQuota, quota_id)
+    quota = session.exec(
+        select(RankQuota).where(
+            RankQuota.id == quota_id,
+            RankQuota.tenant_id == effective_tenant,
+        )
+    ).first()
     if not quota:
         return {"success": False, "error": "Rank quota not found"}
 
@@ -267,10 +301,16 @@ def update_rank_quota(
     return {"success": True, "quota": quota}
 
 
-def delete_rank_quota(quota_id: int) -> dict:
-    """Delete a rank quota requirement."""
+def delete_rank_quota(quota_id: int, tenant_id: Optional[int] = None) -> dict:
+    """Delete a rank quota requirement (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     session = db_session()
-    quota = session.get(RankQuota, quota_id)
+    quota = session.exec(
+        select(RankQuota).where(
+            RankQuota.id == quota_id,
+            RankQuota.tenant_id == effective_tenant,
+        )
+    ).first()
     if not quota:
         return {"success": False, "error": "Rank quota not found"}
 
@@ -281,10 +321,11 @@ def delete_rank_quota(quota_id: int) -> dict:
 
 # -- Dynamic Titles & Accolades Management -----------------------------------
 
-def get_all_titles(tenant_id: int = 1, include_inactive: bool = True) -> list:
+def get_all_titles(tenant_id: Optional[int] = None, include_inactive: bool = True) -> list:
     """Return all Title objects for a tenant, sorted by name."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     session = db_session()
-    stmt = select(Title).where(Title.tenant_id == tenant_id)
+    stmt = select(Title).where(Title.tenant_id == effective_tenant)
     if not include_inactive:
         stmt = stmt.where(Title.is_active == True)
     return session.exec(stmt.order_by(Title.period_type.desc(), Title.name)).all()
@@ -296,9 +337,10 @@ def create_title(
     quantity_required: int = 5,
     description: str = "",
     period_type: str = "monthly",
-    tenant_id: int = 1,
+    tenant_id: Optional[int] = None,
 ) -> dict:
     """Create a new title reward definition."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     name = (name or "").strip()
     activity_required = (activity_required or "").strip()
     if not name:
@@ -316,7 +358,7 @@ def create_title(
     session = db_session()
     existing = session.exec(
         select(Title).where(
-            Title.tenant_id == tenant_id,
+            Title.tenant_id == effective_tenant,
             func.lower(Title.name) == name.lower(),
         )
     ).first()
@@ -324,7 +366,7 @@ def create_title(
         return {"success": False, "error": f"Title '{name}' already exists in this sector"}
 
     new_title = Title(
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant,
         name=name,
         description=description.strip() if description else None,
         activity_required=activity_required,
@@ -346,8 +388,10 @@ def update_title(
     description: str = "",
     period_type: str = "monthly",
     is_active: bool = True,
+    tenant_id: Optional[int] = None,
 ) -> dict:
-    """Update an existing title reward definition."""
+    """Update an existing title reward definition (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     name = (name or "").strip()
     activity_required = (activity_required or "").strip()
     if not name:
@@ -363,7 +407,12 @@ def update_title(
         qty = 5
 
     session = db_session()
-    title = session.get(Title, title_id)
+    title = session.exec(
+        select(Title).where(
+            Title.id == title_id,
+            Title.tenant_id == effective_tenant,
+        )
+    ).first()
     if not title:
         return {"success": False, "error": "Title not found"}
 
@@ -391,10 +440,16 @@ def update_title(
     return {"success": True, "title": title}
 
 
-def delete_title(title_id: int) -> dict:
-    """Delete a title definition."""
+def delete_title(title_id: int, tenant_id: Optional[int] = None) -> dict:
+    """Delete a title definition (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     session = db_session()
-    title = session.get(Title, title_id)
+    title = session.exec(
+        select(Title).where(
+            Title.id == title_id,
+            Title.tenant_id == effective_tenant,
+        )
+    ).first()
     if not title:
         return {"success": False, "error": "Title not found"}
 
@@ -425,23 +480,25 @@ def get_active_period():
     return db_session().exec(select(ACPeriod).filter_by(is_active=True)).first()
 
 
-def members_with_quota_query(tenant_id: int = 1):
+def members_with_quota_query(tenant_id: Optional[int] = None):
     """Return a query for active members that have an AC quota (excludes top ranks)."""
-    quotas = get_rank_quotas_map(tenant_id)
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    quotas = get_rank_quotas_map(effective_tenant)
     allowed = [
         r.lower()
         for r, q in quotas.items()
         if q and q > 0
     ]
     return db_session().query(Member).filter(
+        Member.tenant_id == effective_tenant,
         Member.is_active == True,
         func.lower(Member.current_rank).in_(allowed),
     ).order_by(Member.discord_username)
 
 
-def get_members_with_quota():
+def get_members_with_quota(tenant_id: Optional[int] = None):
     """Return all active members subject to AC quotas."""
-    return members_with_quota_query().all()
+    return members_with_quota_query(tenant_id=tenant_id).all()
 
 
 def get_activity_stats(period):
@@ -966,9 +1023,12 @@ def create_period(period_name, start_date, end_date, tenant_id: int = None):
     return new_period
 
 
-def update_period_name(period_id, period_name):
-    """Update the name of an AC period."""
-    period = db_session().get(ACPeriod, period_id)
+def update_period_name(period_id, period_name, tenant_id: Optional[int] = None):
+    """Update the name of an AC period (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    period = db_session().exec(
+        select(ACPeriod).where(ACPeriod.id == period_id, ACPeriod.tenant_id == effective_tenant)
+    ).first()
     if period:
         period.period_name = period_name
         db_session().commit()
@@ -976,16 +1036,26 @@ def update_period_name(period_id, period_name):
     return False
 
 
-def clear_all_activities(period_id):
-    """Delete all activity entries for a period."""
-    deleted_count = db_session().query(ActivityEntry).filter_by(ac_period_id=period_id).delete()
+def clear_all_activities(period_id, tenant_id: Optional[int] = None):
+    """Delete all activity entries for a period (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    deleted_count = (
+        db_session()
+        .query(ActivityEntry)
+        .filter(
+            ActivityEntry.ac_period_id == period_id,
+            ActivityEntry.tenant_id == effective_tenant,
+        )
+        .delete(synchronize_session=False)
+    )
     db_session().commit()
     return deleted_count
 
 
-def clear_titles(period_id=None, tenant_id: int = 1):
+def clear_titles(period_id=None, tenant_id: Optional[int] = None):
     """Delete title tracking data (monthly activity entries). If period_id is provided, deletes for that period, otherwise for the whole tenant."""
-    query = db_session().query(MonthlyActivityEntry).filter(MonthlyActivityEntry.tenant_id == tenant_id)
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    query = db_session().query(MonthlyActivityEntry).filter(MonthlyActivityEntry.tenant_id == effective_tenant)
     if period_id is not None:
         query = query.filter(MonthlyActivityEntry.ac_period_id == period_id)
     deleted_count = query.delete(synchronize_session=False)
@@ -993,10 +1063,11 @@ def clear_titles(period_id=None, tenant_id: int = 1):
     return deleted_count
 
 
-def clear_all_monthly_entries(tenant_id: int = 1) -> int:
+def clear_all_monthly_entries(tenant_id: Optional[int] = None) -> int:
     """Delete all monthly activity entries for a tenant so they don't accumulate indefinitely."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
     deleted_count = db_session().query(MonthlyActivityEntry).filter(
-        MonthlyActivityEntry.tenant_id == tenant_id
+        MonthlyActivityEntry.tenant_id == effective_tenant
     ).delete(synchronize_session=False)
     db_session().commit()
     return deleted_count
@@ -1055,9 +1126,12 @@ def get_quick_log_data(period_id):
     }
 
 
-def get_member_ac_detail(member_id, period_id):
-    """Fetch details and aggregates of activities for a member in a period."""
-    member = db_session().get(Member, member_id)
+def get_member_ac_detail(member_id, period_id, tenant_id: Optional[int] = None):
+    """Fetch details and aggregates of activities for a member in a period (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    member = db_session().exec(
+        select(Member).where(Member.id == member_id, Member.tenant_id == effective_tenant)
+    ).first()
     if not member:
         return None
 
@@ -1101,11 +1175,15 @@ def get_member_ac_detail(member_id, period_id):
     }
 
 
-def clear_member_activities(member_id, period_id=None):
-    """Clear all activity entries for a member, optionally restricted to a period."""
-    query = db_session().query(ActivityEntry).filter_by(member_id=member_id)
+def clear_member_activities(member_id, period_id=None, tenant_id: Optional[int] = None):
+    """Clear all activity entries for a member, optionally restricted to a period (tenant-scoped)."""
+    effective_tenant = _resolve_tenant_id(tenant_id)
+    query = db_session().query(ActivityEntry).filter(
+        ActivityEntry.member_id == member_id,
+        ActivityEntry.tenant_id == effective_tenant,
+    )
     if period_id:
-        query = query.filter_by(ac_period_id=period_id)
+        query = query.filter(ActivityEntry.ac_period_id == period_id)
     deleted_count = query.delete(synchronize_session=False)
     db_session().commit()
     return deleted_count

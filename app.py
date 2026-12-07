@@ -152,7 +152,7 @@ app.add_middleware(
     SessionMiddleware,
     secret_key=settings.SECRET_KEY,
     max_age=43200,  # 12 hours
-    https_only=False,  # set True in production
+    https_only=settings.SECURE_COOKIES,
     same_site="lax",
 )
 
